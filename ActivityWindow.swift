@@ -19,12 +19,59 @@ struct ActivityItem {
     }
 
     var searchableText: String {
-        [event.appName, event.action, event.source, event.origin.label, threadTitle, event.thread, result].joined(separator: " ")
+        [event.appName, event.action, event.source, event.origin.label, threadTitle, event.thread, result,
+         event.stepTitle ?? "", event.narration ?? ""].joined(separator: " ")
     }
 }
 
-final class ActivityWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
-    private let table = NSTableView()
+private final class ActivityNode: NSObject {
+    let id: String
+    let items: [ActivityItem]
+    let children: [ActivityNode]
+    init(id: String, items: [ActivityItem], children: [ActivityNode] = []) {
+        self.id = id; self.items = items; self.children = children
+    }
+    var isStep: Bool { !children.isEmpty }
+    var item: ActivityItem { items[0] }
+    var active: Bool { items.contains { $0.event.ended == nil } }
+    var started: Date { items.map { $0.event.started }.min()! }
+    var latestStarted: Date { items.map { $0.event.started }.max()! }
+    var canStop: Bool { Set(items.map { $0.event.appKey }).count == 1 && items.allSatisfy { $0.event.canStop } }
+    var title: String { item.event.stepTitle ?? item.event.narration ?? item.event.appName }
+    var result: String {
+        guard isStep else { return item.result }
+        if active { return "In progress" }
+        if items.contains(where: { $0.event.blocked }) { return "Action blocked" }
+        if items.contains(where: { $0.event.interrupted }) { return "Interrupted" }
+        if items.contains(where: { $0.event.success == false }) { return "Action failed" }
+        return items.allSatisfy { $0.event.success == true } ? "Actions returned" : "Outcome unknown"
+    }
+    static func roots(from items: [ActivityItem]) -> [ActivityNode] {
+        var groups: [String: [ActivityItem]] = [:]
+        var roots: [ActivityNode] = []
+        for item in items {
+            let event = item.event
+            if event.origin == .integration, let step = event.stepID, event.stepTitle != nil || event.narration != nil {
+                // Equal captions must never merge unrelated invocations or threads.
+                let key = "step:\(event.source)\u{0}\(event.thread)\u{0}\(step)"
+                groups[key, default: []].append(item)
+            } else { roots.append(ActivityNode(id: "event:\(event.id)", items: [item])) }
+        }
+        for (id, group) in groups {
+            let ordered = group.sorted { $0.event.started < $1.event.started }
+            roots.append(ActivityNode(id: id, items: ordered,
+                children: ordered.map { ActivityNode(id: "event:\($0.event.id)", items: [$0]) }))
+        }
+        return roots.sorted {
+            if $0.active != $1.active { return $0.active }
+            if $0.latestStarted != $1.latestStarted { return $0.latestStarted > $1.latestStarted }
+            return $0.id < $1.id
+        }
+    }
+}
+
+final class ActivityWindowController: NSWindowController, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldDelegate {
+    private let table = NSOutlineView()
     private let search = NSSearchField()
     private let filter = NSSegmentedControl(labels: ["All activity", "In progress"], trackingMode: .selectOne, target: nil, action: nil)
     private let subtitle = NSTextField(labelWithString: "")
@@ -32,13 +79,14 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
     private let clear = NSButton(title: "Clear History", target: nil, action: nil)
     private let openThread = NSButton(title: "Open Thread", target: nil, action: nil)
     private let stopApp = NSButton(title: "Stop App Access", target: nil, action: nil)
-    private let selectionInfo = NSTextField(labelWithString: "Select an action to see its details.")
+    private let selectionInfo = NSTextField(wrappingLabelWithString: "Select a step or action to see its details.")
     private let historyInfo = NSTextField(labelWithString: "")
     private let emptyTitle = NSTextField(labelWithString: "No computer-use activity yet")
     private let emptyDetail = NSTextField(labelWithString: "Connected tools will appear here when they access an app.")
     private let emptyState = NSStackView()
     private var items: [ActivityItem] = []
     private var visible: [ActivityItem] = []
+    private var roots: [ActivityNode] = []
     private var blockedApps = Set<String>()
     private var signature = ""
     private let onTogglePause: () -> Void
@@ -92,7 +140,7 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
         subtitle.stringValue = "\(state) · \(paused ? "Integrated tools paused" : "\(sessions) integrated session\(sessions == 1 ? "" : "s")")"
         pause.title = paused ? "Resume Integrated Access" : "Stop Integrated Access"
         clear.isEnabled = items.contains { $0.event.ended != nil }
-        let nextSignature = items.map { "\($0.event.id)|\($0.result)|\($0.threadTitle)|\($0.threadURL?.absoluteString ?? "")" }.joined(separator: "\n")
+        let nextSignature = items.map { "\($0.event.id)|\($0.result)|\($0.threadTitle)|\($0.threadURL?.absoluteString ?? "")|\($0.event.stepID ?? "")|\($0.event.stepTitle ?? "")|\($0.event.narration ?? "")" }.joined(separator: "\n")
         if nextSignature != signature {
             signature = nextSignature
             applyFilter()
@@ -119,7 +167,7 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
         let header = NSStackView(views: [heading, NSView(), pause])
         header.alignment = .centerY
 
-        search.placeholderString = "Search apps, threads, or actions"
+        search.placeholderString = "Search steps, apps, or threads"
         search.delegate = self
         search.sendsSearchStringImmediately = true
         search.setAccessibilityLabel("Search activity")
@@ -136,10 +184,10 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
         search.widthAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true
 
         let columns: [(String, String, CGFloat, CGFloat)] = [
-            ("app", "Application & action", 270, 190),
-            ("thread", "Thread & source", 320, 190),
-            ("result", "Result", 105, 95),
-            ("time", "Started", 140, 125),
+            ("app", "Step / application & action", 290, 190),
+            ("thread", "Thread & source", 250, 160),
+            ("result", "Action result", 140, 120),
+            ("time", "Started", 125, 110),
         ]
         for (id, title, width, minimum) in columns {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
@@ -151,6 +199,8 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
         }
         table.delegate = self
         table.dataSource = self
+        table.outlineTableColumn = table.tableColumns.first
+        table.indentationPerLevel = 16
         table.rowHeight = 56
         table.intercellSpacing = NSSize(width: 12, height: 0)
         table.usesAlternatingRowBackgroundColors = true
@@ -159,7 +209,7 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.style = .inset
         table.target = self
-        table.doubleAction = #selector(openSelectedThread)
+        table.doubleAction = #selector(activateSelection)
         table.setAccessibilityLabel("Computer-use activity")
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -185,7 +235,8 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
         actions.spacing = 8
         selectionInfo.font = .systemFont(ofSize: 12)
         selectionInfo.textColor = .secondaryLabelColor
-        selectionInfo.lineBreakMode = .byTruncatingMiddle
+        selectionInfo.lineBreakMode = .byWordWrapping
+        selectionInfo.setContentCompressionResistancePriority(.required, for: .vertical)
         selectionInfo.isSelectable = true
         historyInfo.font = .systemFont(ofSize: 11)
         historyInfo.textColor = .tertiaryLabelColor
@@ -226,7 +277,8 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
     }
 
     private func applyFilter() {
-        let selectedID = selectedItem?.event.id
+        let selectedID = selectedNode?.id
+        let expanded = Set(roots.filter { table.isItemExpanded($0) }.map(\.id))
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         visible = items.filter {
             (filter.selectedSegment != 1 || $0.event.ended == nil)
@@ -235,14 +287,16 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
             if ($0.event.ended == nil) != ($1.event.ended == nil) { return $0.event.ended == nil }
             return $0.event.started > $1.event.started
         }
+        roots = ActivityNode.roots(from: visible)
         table.reloadData()
-        if let selectedID, let row = visible.firstIndex(where: { $0.event.id == selectedID }) {
+        for root in roots where expanded.contains(root.id) { table.expandItem(root) }
+        if let selectedID, let row = (0..<table.numberOfRows).first(where: { (table.item(atRow: $0) as? ActivityNode)?.id == selectedID }) {
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         } else { table.deselectAll(nil) }
         emptyState.isHidden = !visible.isEmpty
         if !query.isEmpty {
             emptyTitle.stringValue = "No matching activity"
-            emptyDetail.stringValue = "Try an app name, thread title, or action."
+            emptyDetail.stringValue = "Try a step description, app name, thread title, or action."
         } else if filter.selectedSegment == 1 {
             emptyTitle.stringValue = "No activity in progress"
             emptyDetail.stringValue = "Past actions and observations are available under All activity."
@@ -253,54 +307,79 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
         refreshSelection()
     }
 
-    private var selectedItem: ActivityItem? {
-        visible.indices.contains(table.selectedRow) ? visible[table.selectedRow] : nil
-    }
+    private var selectedNode: ActivityNode? { table.item(atRow: table.selectedRow) as? ActivityNode }
+    private var selectedItem: ActivityItem? { selectedNode?.item }
 
     func selectEvent(id: String) {
-        if let row = visible.firstIndex(where: { $0.event.id == id }) {
+        if let parent = roots.first(where: { $0.isStep && $0.items.contains { $0.event.id == id } }) { table.expandItem(parent) }
+        if let row = (0..<table.numberOfRows).first(where: {
+            guard let node = table.item(atRow: $0) as? ActivityNode else { return false }
+            return !node.isStep && node.item.event.id == id
+        }) {
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }
     }
 
     private func refreshSelection() {
-        guard let item = selectedItem else {
+        guard let node = selectedNode else {
             openThread.isEnabled = false
             stopApp.isEnabled = false
             stopApp.title = "Stop App Access"
-            selectionInfo.stringValue = "Select an action to see its details."
+            selectionInfo.stringValue = "Select a step or action to see its details."
             selectionInfo.toolTip = nil
             return
         }
+        let item = node.item
         openThread.isEnabled = item.threadURL != nil
         let stopped = blockedApps.contains(item.event.appKey)
-        stopApp.isEnabled = item.event.canStop
-        stopApp.title = !item.event.canStop ? "Stop Unavailable" : stopped ? "Resume App Access" : "Stop App Access"
-        stopApp.toolTip = item.event.canStop ? "\(stopped ? "Resume" : "Stop") new requests to \(item.event.appName) through integrated tools." : "This source reports activity but does not expose a stop control."
+        stopApp.isEnabled = node.canStop
+        stopApp.title = !node.canStop ? (node.isStep ? "Select an Action" : "Stop Unavailable") : stopped ? "Resume App Access" : "Stop App Access"
+        stopApp.toolTip = node.canStop ? "\(stopped ? "Resume" : "Stop") new requests to \(item.event.appName) through integrated tools." : node.isStep ? "Expand this step to stop access to a particular app." : "This source reports activity but does not expose a stop control."
         let duration = max(0, (item.event.ended ?? Date()).timeIntervalSince(item.event.started))
         let elapsed = duration < 1 ? "\(Int(duration * 1000)) ms" : String(format: "%.1f s", duration)
         let interrupted = item.event.interrupted ? " · Monitoring ended before completion was confirmed" : ""
         let blocked = item.event.blocked ? " · Request was prevented from reaching the app" : ""
         let observation = item.event.origin != .integration ? " · Observation only" : ""
-        selectionInfo.stringValue = "\(item.result) · \(detailFormatter.string(from: item.event.started)) · \(elapsed)\(interrupted)\(blocked)\(observation)"
+        var details: [String] = []
+        if let title = item.event.stepTitle { details.append("Agent-reported task: \(title)") }
+        if let narration = item.event.narration { details.append("Additional narration: \(narration)") }
+        if node.isStep {
+            details.append("\(node.items.count) recorded action\(node.items.count == 1 ? "" : "s") · \(node.result) · Task outcome is not verified")
+        } else {
+            details.append("\(item.result) · \(detailFormatter.string(from: item.event.started)) · \(elapsed)\(interrupted)\(blocked)\(observation)")
+        }
+        selectionInfo.stringValue = details.joined(separator: "\n")
         selectionInfo.toolTip = "\(item.event.appName) · \(item.event.action)\n\(item.event.source) · \(item.event.origin.label)\n\(item.threadTitle)\n\(selectionInfo.stringValue)\n\(item.event.detail)"
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { visible.count }
+    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        (item as? ActivityNode)?.children.count ?? roots.count
+    }
+    func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        if let node = item as? ActivityNode { return node.children[index] }
+        return roots[index]
+    }
+    func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool { (item as? ActivityNode)?.isStep == true }
 
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard visible.indices.contains(row), let column = tableColumn?.identifier.rawValue else { return nil }
-        let item = visible[row]
+    func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item object: Any) -> NSView? {
+        guard let node = object as? ActivityNode, let column = tableColumn?.identifier.rawValue else { return nil }
+        let item = node.item
         switch column {
         case "app":
+            if node.isStep {
+                let apps = Array(Set(node.items.map { $0.event.appName })).sorted().joined(separator: ", ")
+                let cell = ActivityCell(primary: node.title, secondary: "\(apps) · \(node.items.count) action\(node.items.count == 1 ? "" : "s")", image: nil)
+                cell.toolTip = "Agent-reported task: \(node.title)"
+                return cell
+            }
             return ActivityCell(primary: item.event.appName, secondary: item.event.action,
                                 image: item.event.icon ?? NSImage(systemSymbolName: "app", accessibilityDescription: nil))
         case "thread":
-            return ActivityCell(primary: item.threadTitle, secondary: "\(item.event.source) · \(item.event.origin == .integration ? "Integrated" : "Observed")", image: nil)
+            return ActivityCell(primary: item.threadTitle, secondary: "\(item.event.source) · \(node.isStep ? "Agent-reported" : item.event.origin == .integration ? "Integrated" : "Observed")", image: nil)
         default:
-            let field = NSTextField(labelWithString: column == "result" ? item.result : timeFormatter.string(from: item.event.started))
-            field.font = .systemFont(ofSize: 12, weight: column == "result" && item.event.ended == nil ? .medium : .regular)
-            field.textColor = column == "result" && item.event.ended == nil ? .controlAccentColor : .secondaryLabelColor
+            let field = NSTextField(labelWithString: column == "result" ? node.result : timeFormatter.string(from: node.started))
+            field.font = .systemFont(ofSize: 12, weight: column == "result" && node.active ? .medium : .regular)
+            field.textColor = column == "result" && node.active ? .controlAccentColor : .secondaryLabelColor
             field.lineBreakMode = .byTruncatingTail
             let cell = NSView()
             field.translatesAutoresizingMaskIntoConstraints = false
@@ -314,14 +393,20 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
         }
     }
 
-    func tableViewSelectionDidChange(_ notification: Notification) { refreshSelection() }
+    func outlineViewSelectionDidChange(_ notification: Notification) { refreshSelection() }
     func controlTextDidChange(_ notification: Notification) { applyFilter() }
     @objc private func filterChanged() { applyFilter() }
     @objc private func togglePause() { onTogglePause() }
     @objc private func clearHistory() { onClear() }
     @objc private func showSettings() { onSettings() }
-    @objc private func toggleSelectedApp() { if let item = selectedItem, item.event.canStop { onToggleApp(item.event.appKey) } }
+    @objc private func toggleSelectedApp() { if let node = selectedNode, node.canStop { onToggleApp(node.item.event.appKey) } }
     @objc private func openSelectedThread() { if let url = selectedItem?.threadURL { onOpenThread(url) } }
+    @objc private func activateSelection() {
+        guard let node = selectedNode else { return }
+        if node.isStep {
+            if table.isItemExpanded(node) { table.collapseItem(node) } else { table.expandItem(node) }
+        } else { openSelectedThread() }
+    }
 
     static func selfTest() {
         var pauseToggles = 0, clears = 0
@@ -371,6 +456,31 @@ final class ActivityWindowController: NSWindowController, NSTableViewDataSource,
         precondition(!controller.stopApp.isEnabled && !controller.openThread.isEnabled)
         precondition(observedItem.result == "Session active")
         toggledApp = nil; controller.toggleSelectedApp(); precondition(toggledApp == nil)
+        func described(_ id: String, app: String, step: String, thread: String = "example-thread") -> ActivityItem {
+            var event = AccessEvent(id: id, appKey: app, appName: app, action: "Reading", source: "Example tool", thread: thread, started: started)
+            event.stepID = step; event.stepTitle = "Compare the examples"; event.narration = "Check their headings"
+            event.ended = started.addingTimeInterval(1); event.success = true
+            return ActivityItem(event: event, threadTitle: "Example task", threadURL: threadURL)
+        }
+        let one = described("one", app: "example.one", step: "first")
+        let two = described("two", app: "example.two", step: "first")
+        let separate = described("three", app: "example.one", step: "second")
+        let anotherThread = described("four", app: "example.one", step: "first", thread: "another-thread")
+        controller.filter.selectedSegment = 0
+        controller.update(items: [one, two, separate, anotherThread], paused: false, blockedApps: [], sessions: 1)
+        precondition(controller.roots.count == 3 && controller.table.numberOfRows == 3)
+        let group = controller.roots.first { $0.children.count == 2 }!
+        precondition(group.result == "Actions returned")
+        controller.table.selectRowIndexes(IndexSet(integer: controller.table.row(forItem: group)), byExtendingSelection: false)
+        precondition(!controller.stopApp.isEnabled && controller.selectionInfo.stringValue.contains("Task outcome is not verified"))
+        controller.selectEvent(id: "two")
+        precondition(controller.table.isItemExpanded(group) && controller.selectedItem?.event.id == "two")
+        controller.toggleSelectedApp(); precondition(toggledApp == "example.two")
+        precondition(controller.selectionInfo.stringValue.contains("Check their headings"))
+        controller.search.stringValue = "headings"; controller.applyFilter()
+        precondition(controller.visible.count == 4 && controller.selectedItem?.event.id == "two")
+        precondition(controller.table.isItemExpanded(controller.roots.first { $0.children.count == 2 }!))
+        print("PASS: expandable steps, invocation/thread isolation, narration search, stable selection, and scoped stop controls")
         print("PASS: activity filtering, live ordering, selection stability, thread/app controls, and result states")
     }
 }

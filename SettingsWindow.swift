@@ -13,6 +13,7 @@ final class SettingsWindowController: NSWindowController {
     private let dot = NSButton(checkboxWithTitle: "Show the activity dot in the menu bar", target: nil, action: nil)
     private let openActivity = NSButton(checkboxWithTitle: "Open Activity when the monitor starts", target: nil, action: nil)
     private let login = NSButton(checkboxWithTitle: "Launch at login", target: nil, action: nil)
+    private let narration = NSButton(checkboxWithTitle: "Ask connected agents for additional narration", target: nil, action: nil)
     private let detectorStatus = NSTextField(wrappingLabelWithString: "")
     private let storageStatus = NSTextField(wrappingLabelWithString: "")
     private let loginStatus = NSTextField(wrappingLabelWithString: "")
@@ -48,7 +49,12 @@ final class SettingsWindowController: NSWindowController {
     }
 
     private func buildContent() {
-        guard let content = window?.contentView else { return }
+        guard let windowContent = window?.contentView else { return }
+        let scroll = NSScrollView(frame: windowContent.bounds)
+        scroll.autoresizingMask = [.width, .height]
+        scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
+        let content = SettingsContentView(frame: windowContent.bounds)
+        scroll.documentView = content; windowContent.addSubview(scroll)
         let stack = NSStackView()
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 9
         func add(_ view: NSView) { stack.addArrangedSubview(view) }
@@ -68,11 +74,18 @@ final class SettingsWindowController: NSWindowController {
         }
         let retentionRow = NSStackView(views: [label("Keep history for"), retention])
         retentionRow.spacing = 12; add(retentionRow)
-        add(label("App, action, source, thread, and time only. No screenshots, typed text, or prompts. The latest 10,000 items are kept; in-progress activity is preserved."))
+        add(label("App, action, source, thread, tool descriptions, and time. No raw screenshots, typed text, or prompts. The latest 10,000 items are kept; in-progress activity is preserved."))
         storageStatus.font = .systemFont(ofSize: 11); storageStatus.textColor = .secondaryLabelColor
         add(storageStatus)
         let clear = NSButton(title: "Clear History…", target: self, action: #selector(clearHistory))
         clear.bezelStyle = .rounded; add(clear)
+
+        section("Activity descriptions")
+        add(label("Existing tool titles appear automatically for connected computer-use tools, with no extra generated text. Expand a step in Activity to see its actions."))
+        add(narration)
+        narration.setAccessibilityLabel("Additional agent narration")
+        add(label("Off by default. Adds an optional explanation to the agent’s existing tool call; this can use extra tokens and time. Descriptions may contain task details and follow your local history settings."))
+        add(label("Applies when the client refreshes its tools. Reconnect its computer-use integration if the change does not appear."))
 
         section("Detection")
         add(helper)
@@ -89,7 +102,7 @@ final class SettingsWindowController: NSWindowController {
         add(dot); add(openActivity); add(login)
         loginStatus.font = .systemFont(ofSize: 11); loginStatus.textColor = .secondaryLabelColor
         add(loginStatus)
-        for button in [history, helper, input, dot, openActivity] {
+        for button in [history, helper, input, dot, openActivity, narration] {
             button.target = self; button.action = #selector(changed(_:))
         }
         login.target = self; login.action = #selector(loginChanged)
@@ -104,7 +117,10 @@ final class SettingsWindowController: NSWindowController {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         content.layoutSubtreeIfNeeded()
-        window?.setContentSize(NSSize(width: 650, height: max(700, stack.fittingSize.height + 44)))
+        let height = max(700, stack.fittingSize.height + 44)
+        content.setFrameSize(NSSize(width: 650, height: height))
+        let available = (NSScreen.main?.visibleFrame.height ?? 900) - 80
+        window?.setContentSize(NSSize(width: 650, height: min(height, available)))
     }
 
     private func refresh() {
@@ -114,6 +130,7 @@ final class SettingsWindowController: NSWindowController {
         input.state = settings.detectInput ? .on : .off
         dot.state = settings.showActivityDot ? .on : .off
         openActivity.state = settings.openActivityOnLaunch ? .on : .off
+        narration.state = settings.additionalNarration ? .on : .off
         login.state = !isExample && SMAppService.mainApp.status == .enabled ? .on : .off
         loginStatus.stringValue = !isExample && SMAppService.mainApp.status == .requiresApproval ? "Allow Computer Use Monitor in macOS Login Items to finish setup." : ""
     }
@@ -130,6 +147,7 @@ final class SettingsWindowController: NSWindowController {
         settings.retentionDays = retention.selectedItem?.tag ?? 30
         settings.detectOpenAI = helper.state == .on; settings.detectInput = input.state == .on
         settings.showActivityDot = dot.state == .on; settings.openActivityOnLaunch = openActivity.state == .on
+        settings.additionalNarration = narration.state == .on
         if sender === input, settings.detectInput, !isExample, !CGPreflightListenEventAccess() {
             _ = CGRequestListenEventAccess()
         }
@@ -151,4 +169,25 @@ final class SettingsWindowController: NSWindowController {
         guard !isExample else { return }
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!)
     }
+
+    static func selfTest() {
+        let suite = "local.accessbar.settings-tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = MonitorSettings(defaults)
+        var changes = 0
+        let controller = SettingsWindowController(settings: settings, isExample: true, onChange: { changes += 1 }, onClear: {})
+        precondition(!settings.additionalNarration && controller.narration.state == .off)
+        controller.narration.state = .on; controller.changed(controller.narration)
+        precondition(settings.additionalNarration && changes == 1)
+        precondition(MonitorSettings(defaults).additionalNarration)
+        controller.narration.state = .off; controller.changed(controller.narration)
+        precondition(!settings.additionalNarration && changes == 2)
+        precondition(controller.window!.contentView!.bounds.height <= (NSScreen.main?.visibleFrame.height ?? 900) - 80)
+        print("PASS: narration toggle default, persistence, callbacks, and scrollable settings sizing")
+    }
+}
+
+private final class SettingsContentView: NSView {
+    override var isFlipped: Bool { true }
 }

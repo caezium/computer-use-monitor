@@ -26,11 +26,12 @@ try {
   console.log('Tools:',list.tools.map(t=>t.name).join(', '));
   const tool=list.tools.find(t=>t.name==='js');
   if(!tool) throw new Error('No js tool');
-  const code='nodeRepl.write({ ready: typeof cua.getApp === "function" });';
+  const code='nodeRepl.write({ ready: typeof cua.getApp === "function", monitorTitle: nodeRepl.requestMeta?.["computer-use-monitor"]?.title });';
   const result=await call('tools/call',{name:'js',arguments:{code,title:'Check Computer Use Monitor runtime'}});
   for(const c of result.content??[]) if(c.type==='text') {
     console.log(c.text.slice(-200));
   }
+  assert.ok(result.content.some(c => c.type === 'text' && c.text.includes("monitorTitle: 'Check Computer Use Monitor runtime'")), 'The launcher must preserve the tool title in runtime metadata');
   const status=await new Promise((resolve,reject)=>{
     const socket=net.createConnection(join(homedir(),'Library/Application Support/AccessBar/control.sock'));
     let buffer='';socket.on('error',reject);socket.once('connect',()=>socket.write('{"kind":"status"}\n'));

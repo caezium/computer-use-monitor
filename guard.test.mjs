@@ -5,6 +5,29 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beginAccess, createGuardedService, describe } from './guard.mjs';
+import { contextKey } from './mcp-bridge.mjs';
+
+test('overlapping actions retain their own step context and do not record request arguments', async () => {
+  const previous = globalThis.nodeRepl;
+  const events = [], releases = [];
+  const wrapped = createGuardedService(async () => 'ok', async event => {
+    events.push(event);
+    await new Promise(resolve => releases.push(resolve));
+    return () => {};
+  });
+  try {
+    globalThis.nodeRepl = { requestMeta: { [contextKey]: { stepID: 'one', title: 'Read the example', narration: 'Check its heading' } } };
+    const first = wrapped({ type: 'execute', method: 'paste', args: [{ app: 'Example', text: 'secret-text' }] });
+    globalThis.nodeRepl = { requestMeta: { [contextKey]: { stepID: 'two', title: 'Select a result' } } };
+    const second = wrapped({ type: 'execute', method: 'click', args: [{ app: 'Example', x: 10, y: 20 }] });
+    releases.reverse().forEach(resolve => resolve());
+    await Promise.all([first, second]);
+    assert.deepEqual(events.map(event => event.stepID), ['one', 'two']);
+    assert.deepEqual(events.map(event => event.stepTitle), ['Read the example', 'Select a result']);
+    assert.equal(events[0].narration, 'Check its heading');
+    assert.ok(!JSON.stringify(events).includes('secret-text'));
+  } finally { globalThis.nodeRepl = previous; }
+});
 
 test('only app and action metadata are reported, never input or screen contents', async () => {
   const request = { type:'execute', method:'paste', args:[{ app:'Example App', text:'private input' }] };

@@ -20,12 +20,15 @@ struct AccessEvent: Codable {
     var sourcePID: Int32?
     var threadTitle: String?
     var threadLink: String?
+    var stepID: String?
+    var stepTitle: String?
+    var narration: String?
 
     var canStop: Bool { origin == .integration && !appKey.isEmpty && appKey != "App inventory" }
 
     enum CodingKeys: String, CodingKey {
         case id, appKey, appName, action, source, thread, started, ended, success, blocked, interrupted
-        case origin, detail, sourcePID, threadTitle, threadLink
+        case origin, detail, sourcePID, threadTitle, threadLink, stepID, stepTitle, narration
     }
 }
 
@@ -263,15 +266,17 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handle(_ message: [String: Any]) -> [String: Any] {
         let kind = message["kind"] as? String ?? ""
+        if kind == "preferences" { return ["additionalNarration": settings.additionalNarration] }
         if kind == "status" {
             return ["paused": paused, "blockedApps": Array(blocked), "monitoredSessions": clients.count,
-                    "savedHistory": settings.saveHistory, "historyError": historyError ?? "",
+                    "savedHistory": settings.saveHistory, "historyError": historyError ?? "", "additionalNarration": settings.additionalNarration,
                     "openAIDetection": detection.helperStatus, "inputDetection": detection.inputStatus,
                     "events": events.suffix(30).map {
                 ["app": $0.appName, "appKey": $0.appKey, "action": $0.action,
                  "active": $0.ended == nil, "source": $0.source, "thread": $0.thread,
                  "blocked": $0.blocked, "interrupted": $0.interrupted,
-                 "origin": $0.origin.rawValue, "canStop": $0.canStop] as [String: Any]
+                 "origin": $0.origin.rawValue, "canStop": $0.canStop,
+                 "stepID": $0.stepID ?? "", "stepTitle": $0.stepTitle ?? "", "narration": $0.narration ?? ""] as [String: Any]
             }]
         }
         guard let id = message["id"] as? String, id.count < 128 else { return ["allowed": false] }
@@ -292,6 +297,12 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if source == "Codex computer use", identity != nil { source = "T3 · Codex" }
             var event = AccessEvent(id: id, appKey: key, appName: name, icon: icon,
                 action: action, source: source, thread: thread, started: Date())
+            event.stepID = Self.descriptionText(message["stepID"], limit: 128)
+            if event.stepID != nil {
+                event.stepTitle = Self.descriptionText(message["stepTitle"], limit: 80)
+                // Stale tool schemas must not keep collecting narration after the user disables it.
+                event.narration = settings.additionalNarration ? Self.descriptionText(message["narration"], limit: 320) : nil
+            }
             if let identity {
                 event.threadTitle = identity.title; event.threadLink = identity.url?.absoluteString
             }
@@ -317,6 +328,15 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return ["ok": true]
         }
         return ["allowed": false]
+    }
+
+    private static func descriptionText(_ value: Any?, limit: Int) -> String? {
+        guard let value = value as? String else { return nil }
+        let cleaned = value.unicodeScalars.map { scalar -> String in
+            let category = scalar.properties.generalCategory
+            return category == .control || category == .format ? " " : String(scalar)
+        }.joined().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return cleaned.isEmpty ? nil : String(cleaned.prefix(limit))
     }
 
     private var latestByApp: [AccessEvent] {
@@ -394,6 +414,12 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let age = ago < 60 ? "\(max(0, ago))s ago" : "\(ago / 60)m ago"
             let detail = stopped ? "Integrated access stopped" : !active.isEmpty ? "\(active.last!.action) active" : event.blocked ? "Last request blocked · \(age)" : event.interrupted ? "Observation interrupted · \(age)" : event.origin != .integration ? "Observed · \(age)" : "Last access: \(event.action.lowercased()), \(age)\(event.success == false ? " · failed" : "")"
             let status = info(detail); status.indentationLevel = 1; apps.addItem(status)
+            if let title = (active.last ?? event).stepTitle {
+                let label = title.count > 42 ? String(title.prefix(41)) + "…" : title
+                let task = info("Task: \(label)"); task.indentationLevel = 1
+                task.toolTip = "Agent-reported task: \(title)"
+                apps.addItem(task)
+            }
             let source = info(event.source)
             source.indentationLevel = 1; apps.addItem(source)
             let threads = Dictionary(grouping: events.filter { $0.appKey == event.appKey && !$0.thread.isEmpty }, by: \.thread)
@@ -579,7 +605,21 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             action: "Reading", source: "Test", thread: "", started: .distantPast))
         rebuildMenu()
         precondition(menu.items[0].submenu!.items.contains { $0.title == "Stop Using Still Active" })
+        precondition(handle(["kind": "preferences"])["additionalNarration"] as? Bool == false)
+        var described: [String: Any] = ["kind": "begin", "id": "described-off", "app": alpha, "action": "Reading",
+            "stepID": "example-step", "stepTitle": "  Read\n\u{202E}the example  ", "narration": "Inspect its heading"]
+        _ = handle(described)
+        precondition(events.last?.stepTitle == "Read the example" && events.last?.narration == nil)
+        settings.additionalNarration = true
+        described["id"] = "described-on"; _ = handle(described)
+        precondition(events.last?.narration == "Inspect its heading")
+        settings.additionalNarration = false
+        described["id"] = "described-stale"; _ = handle(described)
+        precondition(events.last?.stepID == "example-step" && events.last?.narration == nil)
+        described["id"] = "described-missing-context"; described.removeValue(forKey: "stepID"); _ = handle(described)
+        precondition(events.last?.stepTitle == nil && events.last?.narration == nil)
         print("PASS: app and global blocking, denied/interrupted history, completion, and active requests surviving clear/retention")
+        print("PASS: default-off narration, live settings, title sanitization, and rejection of stale narration")
         NSStatusBar.system.removeStatusItem(status)
     }
 }
@@ -675,6 +715,7 @@ enum AccessBarMain {
             ActivityWindowController.selfTest()
             try! HistoryStore.selfTest()
             ActivityDetection.selfTest()
+            SettingsWindowController.selfTest()
             defaults.removePersistentDomain(forName: suite)
             return
         }

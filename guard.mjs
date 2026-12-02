@@ -2,6 +2,7 @@ import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { contextKey, cleanDescription } from './mcp-bridge.mjs';
 
 export const socketPath = join(homedir(), 'Library', 'Application Support', 'AccessBar', 'control.sock');
 
@@ -71,10 +72,14 @@ export function createGuardedService(invoke, begin = beginAccess) {
     if (request.type === 'setup') return invoke(request);
     let metadata = globalThis.nodeRepl?.requestMeta?.['x-codex-turn-metadata'];
     if (typeof metadata === 'string') { try { metadata = JSON.parse(metadata); } catch { metadata = undefined; } }
+    const context = globalThis.nodeRepl?.requestMeta?.[contextKey];
     const finish = await begin({
       id: randomUUID(), ...describe(request), source: process.env.COMPUTER_USE_MONITOR_SOURCE || 'Codex computer use',
       thread: metadata?.thread_id || metadata?.threadId || metadata?.session_id || '',
       turn: metadata?.turn_id || '',
+      stepID: cleanDescription(context?.stepID, 128),
+      stepTitle: cleanDescription(context?.title, 80),
+      narration: cleanDescription(context?.narration, 320),
     });
     try {
       const result = await invoke(request);

@@ -4,6 +4,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
 import net from 'node:net';
+import { bridgeMCP, readPreferences } from './mcp-bridge.mjs';
 
 const home = homedir();
 const root = dirname(fileURLToPath(import.meta.url));
@@ -37,7 +38,10 @@ while (!ready && Date.now() < deadline) {
   if (!ready) await new Promise(resolve => setTimeout(resolve, 100));
 }
 if (!ready) throw new Error('Computer Use Monitor did not start; computer use remains unavailable.');
-const child = spawn(config.command, config.args, { env, stdio: 'inherit' });
+const child = spawn(config.command, config.args, { env, stdio: ['pipe', 'pipe', 'inherit'] });
+const bridge = bridgeMCP({ clientInput: process.stdin, clientOutput: process.stdout,
+  serverInput: child.stdin, serverOutput: child.stdout, preferences: () => readPreferences(monitorSocket) });
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
-child.on('exit', code => process.exit(code ?? 1));
-child.on('error', error => { console.error(error.message); process.exit(1); });
+child.on('close', code => { process.stdin.destroy(); process.exitCode = code ?? 1; });
+child.on('error', error => { console.error(error.message); bridge.stop(); process.stdin.destroy(); process.exitCode = 1; });
+bridge.done.catch(error => { console.error(error.message); child.kill(); process.stdin.destroy(); process.exitCode = 1; });

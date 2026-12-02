@@ -15,7 +15,9 @@ enum ExampleScreenshots {
                   secondsAgo: Double, result: Bool? = true) -> ActivityItem {
             let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle).map { NSWorkspace.shared.icon(forFile: $0.path) }
             var event = AccessEvent(id: id, appKey: bundle, appName: app, icon: icon, action: action,
-                source: "T3 · Codex", thread: "example-\(id)", started: now.addingTimeInterval(-secondsAgo))
+                source: "T3 · Codex", thread: "example-\(bundle)", started: now.addingTimeInterval(-secondsAgo))
+            event.stepID = id == "click" ? "reading" : id
+            event.stepTitle = app == "Safari" ? "Check available train departures" : app == "TextEdit" ? "Write a comparison of the options" : "Read the sample document"
             if let result { event.ended = event.started.addingTimeInterval(0.6); event.success = result }
             return ActivityItem(event: event, threadTitle: task,
                                 threadURL: URL(string: "t3code://threads/00000000-0000-0000-0000-000000000000/example-\(id)"))
@@ -37,7 +39,7 @@ enum ExampleScreenshots {
         activity.present()
         activity.update(items: items, paused: false, blockedApps: [], sessions: 2,
                         historySummary: "Example data · Saved locally · 30 days")
-        activity.selectEvent(id: "document")
+        activity.selectEvent(id: "reading")
         try capture(activity.window!, to: directory.appendingPathComponent("activity.png"))
         activity.selectEvent(id: "observed")
         try capture(activity.window!, to: directory.appendingPathComponent("observed-activity.png"))

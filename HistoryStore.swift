@@ -7,7 +7,7 @@ struct MonitorSettings {
         self.defaults = defaults
         defaults.register(defaults: ["saveHistory": true, "retentionDays": 30,
                                     "detectOpenAI": true, "detectInput": false,
-                                    "showActivityDot": true, "openActivityOnLaunch": false])
+                                    "showActivityDot": true, "openActivityOnLaunch": false, "additionalNarration": false])
     }
     var saveHistory: Bool { get { defaults.bool(forKey: "saveHistory") } nonmutating set { defaults.set(newValue, forKey: "saveHistory") } }
     var retentionDays: Int { get { defaults.integer(forKey: "retentionDays") } nonmutating set { defaults.set(newValue, forKey: "retentionDays") } }
@@ -15,6 +15,7 @@ struct MonitorSettings {
     var detectInput: Bool { get { defaults.bool(forKey: "detectInput") } nonmutating set { defaults.set(newValue, forKey: "detectInput") } }
     var showActivityDot: Bool { get { defaults.bool(forKey: "showActivityDot") } nonmutating set { defaults.set(newValue, forKey: "showActivityDot") } }
     var openActivityOnLaunch: Bool { get { defaults.bool(forKey: "openActivityOnLaunch") } nonmutating set { defaults.set(newValue, forKey: "openActivityOnLaunch") } }
+    var additionalNarration: Bool { get { defaults.bool(forKey: "additionalNarration") } nonmutating set { defaults.set(newValue, forKey: "additionalNarration") } }
     var historyDescription: String {
         saveHistory ? (retentionDays == 0 ? "Saved locally · Until cleared" : "Saved locally · \(retentionDays) days") : "Not saved · Cleared on quit"
     }
@@ -109,10 +110,18 @@ final class HistoryStore {
         var event = AccessEvent(id: "restart", appKey: "example", appName: "Example", icon: nil,
                                 action: "Reading", source: "Example tool", thread: "example-thread", started: date)
         event.threadTitle = "Example task"
+        event.stepID = "example-step"
+        event.stepTitle = "Read the sample heading"
+        event.narration = "Check how the document is organized"
         do { let store = try HistoryStore(directory: directory); try store.save(event) }
         let reopened = try HistoryStore(directory: directory)
         let loaded = try reopened.load()
         precondition(loaded.count == 1 && loaded[0].threadTitle == "Example task" && loaded[0].ended == nil)
+        precondition(loaded[0].stepID == event.stepID && loaded[0].stepTitle == event.stepTitle && loaded[0].narration == event.narration)
+        var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as! [String: Any]
+        for key in ["stepID", "stepTitle", "narration"] { legacy.removeValue(forKey: key) }
+        let restored = try JSONDecoder().decode(AccessEvent.self, from: JSONSerialization.data(withJSONObject: legacy))
+        precondition(restored.stepID == nil && restored.stepTitle == nil && restored.narration == nil)
         event.ended = date; event.success = true; try reopened.save(event)
         precondition(try! reopened.load().count == 1)
         var old = AccessEvent(id: "old", appKey: "example", appName: "Example", icon: nil,
@@ -127,5 +136,6 @@ final class HistoryStore {
         let attributes = try FileManager.default.attributesOfItem(atPath: reopened.url.path)
         precondition((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         print("PASS: durable history, upserts, retention, active preservation, erasure, and private file permissions")
+        print("PASS: persisted task descriptions and backward-compatible history decoding")
     }
 }
