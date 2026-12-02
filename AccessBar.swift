@@ -1,0 +1,690 @@
+import AppKit
+import Foundation
+import Darwin
+
+struct AccessEvent: Codable {
+    let id: String
+    let appKey: String
+    let appName: String
+    var icon: NSImage? = nil
+    let action: String
+    let source: String
+    let thread: String
+    let started: Date
+    var ended: Date?
+    var success: Bool?
+    var blocked = false
+    var interrupted = false
+    var origin: ActivityOrigin = .integration
+    var detail = ""
+    var sourcePID: Int32?
+    var threadTitle: String?
+    var threadLink: String?
+
+    var canStop: Bool { origin == .integration && !appKey.isEmpty && appKey != "App inventory" }
+
+    enum CodingKeys: String, CodingKey {
+        case id, appKey, appName, action, source, thread, started, ended, success, blocked, interrupted
+        case origin, detail, sourcePID, threadTitle, threadLink
+    }
+}
+
+final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var status: NSStatusItem!
+    private let menu = NSMenu()
+    private var events: [AccessEvent] = []
+    private var clients = Set<String>()
+    private let threadResolver: ThreadResolver
+    private let activityIndicator = StatusActivityIndicator()
+    private let defaults: UserDefaults
+    private var paused: Bool
+    private var blocked: Set<String>
+    private var server: ControlServer?
+    private var menuOpen = false
+    private var lastMenuSignature = ""
+    private var timer: Timer?
+    private var activityWindow: ActivityWindowController?
+    private var settingsWindow: SettingsWindowController?
+    private let settings: MonitorSettings
+    private var historyStore: HistoryStore?
+    private var historyError: String?
+    private var historyWasEnabled = true
+    private let detection = ActivityDetection()
+    private var lastPrune = Date.distantPast
+
+    init(defaults: UserDefaults = .standard, threadResolver: ThreadResolver = ThreadResolver()) {
+        self.defaults = defaults
+        self.threadResolver = threadResolver
+        settings = MonitorSettings(defaults)
+        paused = defaults.bool(forKey: "paused")
+        blocked = Set(defaults.stringArray(forKey: "blockedApps") ?? [])
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        installApplicationMenu()
+        status = NSStatusBar.system.statusItem(withLength: StatusIcon.itemLength)
+        status.button?.image = StatusIcon.cursor
+        status.button?.imageScaling = .scaleNone
+        status.menu = menu
+        menu.delegate = self
+        do {
+            server = try ControlServer { [weak self] message in
+                self?.handle(message) ?? ["allowed": false]
+            }
+        } catch {
+            paused = true
+            showError(error.localizedDescription)
+        }
+        loadHistory()
+        detection.onEvent = { [weak self] in self?.recordObservation($0) }
+        detection.onEnd = { [weak self] id, interrupted in self?.endObservation(id, interrupted: interrupted) }
+        detection.configure(openAI: settings.detectOpenAI, input: settings.detectInput)
+        rebuildMenu()
+        refreshStatus()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.detection.checkProcesses()
+            if let self, Date().timeIntervalSince(self.lastPrune) > 60 {
+                self.trimHistory()
+                self.detection.configure(openAI: self.settings.detectOpenAI, input: self.settings.detectInput)
+            }
+            self?.refreshStatus()
+            if self?.menuOpen == true { self?.refreshOpenMenu() }
+        }
+        if settings.openActivityOnLaunch { showActivity() }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        for index in events.indices where events[index].ended == nil {
+            events[index].ended = Date(); events[index].interrupted = true
+            persist(events[index])
+        }
+    }
+
+    private func loadHistory() {
+        historyWasEnabled = settings.saveHistory
+        do {
+            let store = try HistoryStore()
+            if settings.saveHistory {
+                events = try store.load()
+                var icons: [String: NSImage] = [:]
+                for index in events.indices where !events[index].appKey.isEmpty {
+                    let key = events[index].appKey
+                    let icon = icons[key] ?? identify(key).2
+                    events[index].icon = icon
+                    if let icon { icons[key] = icon }
+                }
+                // A saved open interval cannot be claimed active after the monitor has restarted.
+                for index in events.indices where events[index].ended == nil {
+                    events[index].ended = Date(); events[index].interrupted = true
+                    try store.save(events[index])
+                }
+            } else { try store.clear() }
+            historyStore = store
+            trimHistory()
+        } catch { historyError = error.localizedDescription }
+    }
+
+    private func persist(_ event: AccessEvent) {
+        guard settings.saveHistory, let historyStore else { return }
+        do { try historyStore.save(event); historyError = nil }
+        catch { historyError = error.localizedDescription }
+    }
+
+    private func recordObservation(_ event: AccessEvent) {
+        events.append(event); persist(event); trimHistory(); refreshStatus()
+        if menuOpen { rebuildMenu() }
+    }
+
+    private func endObservation(_ id: String, interrupted: Bool) {
+        guard let index = events.lastIndex(where: { $0.id == id && $0.ended == nil }) else { return }
+        events[index].ended = Date(); events[index].interrupted = interrupted
+        persist(events[index]); refreshStatus()
+        if menuOpen { rebuildMenu() }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showActivity()
+        return false
+    }
+
+    private func installApplicationMenu() {
+        let root = NSMenu()
+        let applicationItem = NSMenuItem()
+        let applicationMenu = NSMenu(title: MonitorIdentity.name)
+        let preferences = command("Settings…", #selector(showSettings)); preferences.keyEquivalent = ","
+        applicationMenu.addItem(preferences)
+        applicationMenu.addItem(.separator())
+        applicationMenu.addItem(command("Quit \(MonitorIdentity.name)", #selector(quit)))
+        applicationMenu.items.last?.keyEquivalent = "q"
+        applicationItem.submenu = applicationMenu
+        root.addItem(applicationItem)
+        let fileItem = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
+        let file = NSMenu(title: "File")
+        let activity = command("Open Activity", #selector(showActivity)); activity.keyEquivalent = "o"
+        file.addItem(activity)
+        file.addItem(NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        fileItem.submenu = file; root.addItem(fileItem)
+        let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        let edit = NSMenu(title: "Edit")
+        for (title, action, key) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
+            edit.addItem(NSMenuItem(title: title, action: NSSelectorFromString(action), keyEquivalent: key))
+        }
+        editItem.submenu = edit; root.addItem(editItem)
+        NSApp.mainMenu = root
+    }
+
+    @objc private func showActivity() {
+        if activityWindow == nil {
+            activityWindow = ActivityWindowController(
+                onTogglePause: { [weak self] in self?.togglePause() },
+                onToggleApp: { [weak self] key in self?.toggleAppKey(key) },
+                onOpenThread: { [weak self] url in self?.openThreadURL(url) },
+                onClear: { [weak self] in self?.confirmClearHistory() },
+                onSettings: { [weak self] in self?.showSettings() })
+        }
+        activityWindow?.present()
+        refreshActivityWindow()
+    }
+
+    private func refreshActivityWindow() {
+        guard let activityWindow, activityWindow.window?.isVisible == true else { return }
+        let items = events.map { event -> ActivityItem in
+            let identity = event.ended == nil ? threadResolver.resolve(event.thread) : nil
+            return ActivityItem(event: event,
+                threadTitle: identity?.title ?? event.threadTitle ?? (event.thread.isEmpty ? "Thread unavailable" : "Thread \(event.thread.prefix(8))"),
+                threadURL: identity?.url ?? event.threadLink.flatMap(URL.init(string:)))
+        }
+        activityWindow.update(items: items, paused: paused, blockedApps: blocked, sessions: clients.count,
+                              historySummary: historyError == nil ? settings.historyDescription : "History error · See Settings")
+    }
+
+    private func trimHistory(limit: Int = HistoryStore.maximumEvents) {
+        let cutoff = settings.retentionDays > 0 ? Date().addingTimeInterval(-Double(settings.retentionDays) * 86400) : Date.distantPast
+        events.removeAll { $0.ended != nil && $0.started < cutoff }
+        var excess = max(0, events.count - limit)
+        events.removeAll { event in
+            guard excess > 0, event.ended != nil else { return false }
+            excess -= 1
+            return true
+        }
+        if Date().timeIntervalSince(lastPrune) > 60 {
+            if settings.saveHistory { do { try historyStore?.prune(days: settings.retentionDays) } catch { historyError = error.localizedDescription } }
+            lastPrune = Date()
+        }
+    }
+
+    @objc private func showSettings() {
+        if settingsWindow == nil {
+            settingsWindow = SettingsWindowController(settings: settings,
+                onChange: { [weak self] in self?.settingsChanged() },
+                onClear: { [weak self] in self?.confirmClearHistory() })
+        }
+        refreshSettings(); settingsWindow?.present()
+    }
+
+    private func refreshSettings() {
+        settingsWindow?.updateStatus(history: historyError.map { "History unavailable: \($0). Existing storage has not been replaced." }
+            ?? settings.historyDescription, helper: detection.helperStatus, input: detection.inputStatus)
+    }
+
+    private func settingsChanged() {
+        do {
+            if !settings.saveHistory {
+                if let historyStore { try historyStore.clear() }
+                else if historyError != nil { try HistoryStore.eraseUnreadableStorage(); historyError = nil }
+            }
+            else {
+                if historyStore == nil { historyStore = try HistoryStore() }
+                if !historyWasEnabled { for event in events { try historyStore?.save(event) } }
+            }
+            historyError = nil
+        } catch { historyError = error.localizedDescription }
+        historyWasEnabled = settings.saveHistory
+        lastPrune = .distantPast; trimHistory()
+        detection.configure(openAI: settings.detectOpenAI, input: settings.detectInput)
+        rebuildMenu(); refreshStatus()
+    }
+
+    private func identify(_ target: String) -> (String, String, NSImage?) {
+        if target == "App inventory" { return (target, "App inventory", NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)) }
+        let workspace = NSWorkspace.shared
+        let url: URL?
+        if target.hasPrefix("/") { url = URL(fileURLWithPath: target) }
+        else { url = workspace.urlForApplication(withBundleIdentifier: target) ?? workspace.fullPath(forApplication: target).map { URL(fileURLWithPath: $0) } }
+        guard let url else { return (target, target, NSImage(systemSymbolName: "app", accessibilityDescription: nil)) }
+        let bundle = Bundle(url: url)
+        let name = bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? url.deletingPathExtension().lastPathComponent
+        return (bundle?.bundleIdentifier ?? url.path, name, workspace.icon(forFile: url.path))
+    }
+
+    private func handle(_ message: [String: Any]) -> [String: Any] {
+        let kind = message["kind"] as? String ?? ""
+        if kind == "status" {
+            return ["paused": paused, "blockedApps": Array(blocked), "monitoredSessions": clients.count,
+                    "savedHistory": settings.saveHistory, "historyError": historyError ?? "",
+                    "openAIDetection": detection.helperStatus, "inputDetection": detection.inputStatus,
+                    "events": events.suffix(30).map {
+                ["app": $0.appName, "appKey": $0.appKey, "action": $0.action,
+                 "active": $0.ended == nil, "source": $0.source, "thread": $0.thread,
+                 "blocked": $0.blocked, "interrupted": $0.interrupted,
+                 "origin": $0.origin.rawValue, "canStop": $0.canStop] as [String: Any]
+            }]
+        }
+        guard let id = message["id"] as? String, id.count < 128 else { return ["allowed": false] }
+        if kind == "client" {
+            clients.insert(id)
+            refreshStatus()
+            if menuOpen { rebuildMenu() }
+            return ["allowed": true]
+        }
+        if kind == "begin" {
+            guard let target = message["app"] as? String, target.count < 1024,
+                  let action = message["action"] as? String, action.count < 80 else { return ["allowed": false] }
+            let (key, name, icon) = identify(target)
+            let denied = paused || blocked.contains(key)
+            let thread = String((message["thread"] as? String ?? "").prefix(128))
+            let identity = threadResolver.resolve(thread)
+            var source = String((message["source"] as? String ?? "Computer Use").prefix(80))
+            if source == "Codex computer use", identity != nil { source = "T3 · Codex" }
+            var event = AccessEvent(id: id, appKey: key, appName: name, icon: icon,
+                action: action, source: source, thread: thread, started: Date())
+            if let identity {
+                event.threadTitle = identity.title; event.threadLink = identity.url?.absoluteString
+            }
+            if denied { event.blocked = true; event.ended = event.started }
+            events.append(event)
+            persist(event)
+            trimHistory()
+            refreshStatus()
+            if menuOpen { rebuildMenu() }
+            return ["allowed": !denied]
+        }
+        if kind == "end" || kind == "disconnected" {
+            clients.remove(id)
+            if let index = events.lastIndex(where: { $0.id == id && $0.ended == nil }) {
+                events[index].ended = Date()
+                events[index].success = message["success"] as? Bool
+                events[index].interrupted = kind == "disconnected"
+                persist(events[index])
+            }
+            trimHistory()
+            refreshStatus()
+            if menuOpen { rebuildMenu() }
+            return ["ok": true]
+        }
+        return ["allowed": false]
+    }
+
+    private var latestByApp: [AccessEvent] {
+        var seen = Set<String>()
+        return events.reversed().filter { seen.insert($0.appKey).inserted }.sorted { $0.appName < $1.appName }
+    }
+
+    private func refreshStatus() {
+        let active = events.filter { $0.ended == nil }
+        let recent = events.last.map { !$0.blocked && Date().timeIntervalSince($0.started) < 3 } ?? false
+        activityIndicator.update(button: status.button, active: settings.showActivityDot && (!active.isEmpty || recent), paused: settings.showActivityDot && paused)
+        status.button?.title = ""
+        status.button?.setAccessibilityLabel(MonitorIdentity.name)
+        let apps = Array(Set(active.map(\.appName))).sorted().joined(separator: ", ")
+        status.button?.toolTip = paused ? "Integrated access stopped; observed activity may continue" : apps.isEmpty ? "\(MonitorIdentity.name): no activity detected" : "Computer Use: \(apps)"
+        refreshActivityWindow()
+        refreshSettings()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) { menuOpen = true; rebuildMenu() }
+    func menuDidClose(_ menu: NSMenu) { menuOpen = false }
+
+    private func refreshOpenMenu() {
+        let signature = latestByApp.map { "\($0.id):\(Int(Date().timeIntervalSince($0.started) / 10)):\($0.ended != nil)" }.joined()
+        if signature != lastMenuSignature { lastMenuSignature = signature; rebuildMenu() }
+    }
+
+    private func info(_ title: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        return item
+    }
+
+    private func command(_ title: String, _ action: Selector, object: Any? = nil) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self; item.representedObject = object
+        return item
+    }
+
+    private func rebuildMenu() {
+        menu.removeAllItems()
+        let use = NSMenuItem(title: "Computer Use", action: nil, keyEquivalent: "")
+        let heading = NSMutableAttributedString(string: "Computer Use", attributes: [.font: NSFont.systemFont(ofSize: 14, weight: .semibold)])
+        let recent = latestByApp.filter { (!$0.canStop || (!paused && !blocked.contains($0.appKey))) && !$0.blocked && ($0.ended == nil || Date().timeIntervalSince($0.started) < 60) }
+        if !recent.isEmpty {
+            heading.append(NSAttributedString(string: "     "))
+            for event in recent.prefix(6) {
+                if let icon = event.icon?.copy() as? NSImage {
+                    icon.size = NSSize(width: 18, height: 18)
+                    let attachment = NSTextAttachment(); attachment.image = icon
+                    attachment.bounds = NSRect(x: 0, y: -3, width: 18, height: 18)
+                    heading.append(NSAttributedString(attachment: attachment))
+                }
+            }
+            if recent.count > 6 { heading.append(NSAttributedString(string: " +\(recent.count - 6)")) }
+        }
+        use.attributedTitle = heading
+        let cursor = StatusIcon.cursor.copy() as? NSImage
+        cursor?.size = NSSize(width: 16, height: 17.33)
+        use.image = cursor
+        let apps = NSMenu()
+        let activeApps = Set(events.filter { $0.ended == nil }.map(\.appKey))
+        let menuEvents = Array(latestByApp.sorted {
+            if activeApps.contains($0.appKey) != activeApps.contains($1.appKey) { return activeApps.contains($0.appKey) }
+            return $0.started > $1.started
+        }.prefix(max(20, activeApps.count)))
+        for event in menuEvents {
+            let stopped = event.canStop && blocked.contains(event.appKey)
+            let item = event.canStop ? command(stopped ? "Resume Using \(event.appName)" : "Stop Using \(event.appName)", #selector(toggleApp(_:)), object: event.appKey) : info(event.appName)
+            item.toolTip = event.canStop ? "Stops new requests through integrated tools only." : "Observed activity · stop control unavailable"
+            let icon = event.icon?.copy() as? NSImage; icon?.size = NSSize(width: 18, height: 18); item.image = icon
+            apps.addItem(item)
+            let active = events.filter { $0.appKey == event.appKey && $0.ended == nil }
+            let ago = Int(Date().timeIntervalSince(event.started))
+            let age = ago < 60 ? "\(max(0, ago))s ago" : "\(ago / 60)m ago"
+            let detail = stopped ? "Integrated access stopped" : !active.isEmpty ? "\(active.last!.action) active" : event.blocked ? "Last request blocked · \(age)" : event.interrupted ? "Observation interrupted · \(age)" : event.origin != .integration ? "Observed · \(age)" : "Last access: \(event.action.lowercased()), \(age)\(event.success == false ? " · failed" : "")"
+            let status = info(detail); status.indentationLevel = 1; apps.addItem(status)
+            let source = info(event.source)
+            source.indentationLevel = 1; apps.addItem(source)
+            let threads = Dictionary(grouping: events.filter { $0.appKey == event.appKey && !$0.thread.isEmpty }, by: \.thread)
+            for (thread, activity) in threads.sorted(by: { $0.value.last!.started > $1.value.last!.started }).prefix(5) {
+                let identity = threadResolver.resolve(thread)
+                let title = identity?.title ?? activity.last?.threadTitle ?? "Thread \(thread.prefix(8))"
+                let label = title.count > 42 ? String(title.prefix(41)) + "…" : title
+                let item: NSMenuItem
+                if let url = identity?.url ?? activity.last?.threadLink.flatMap(URL.init(string:)) { item = command(label, #selector(openThread(_:)), object: url) }
+                else { item = info(label) }
+                item.toolTip = title + (activity.contains { $0.ended == nil } ? " · access in progress" : " · recent access")
+                item.indentationLevel = 1
+                item.image = NSImage(systemSymbolName: "bubble.left", accessibilityDescription: nil)
+                apps.addItem(item)
+            }
+        }
+        let known = Set(menuEvents.map(\.appKey))
+        for key in blocked.subtracting(known).sorted() {
+            let (_, name, _) = identify(key)
+            apps.addItem(command("Resume Using \(name)", #selector(toggleApp(_:)), object: key))
+        }
+        if apps.items.isEmpty { apps.addItem(info("No monitored app access yet")) }
+        use.submenu = apps; menu.addItem(use)
+        menu.addItem(.separator())
+        menu.addItem(command("Open Activity…", #selector(showActivity)))
+        let activeCount = events.filter { $0.ended == nil }.count
+        menu.addItem(info(paused ? "Integrated tools paused" : activeCount > 0 ? "\(activeCount) active item\(activeCount == 1 ? "" : "s")" : "No activity detected"))
+        menu.addItem(command(paused ? "Resume Integrated Access" : "Stop Integrated Access", #selector(togglePause)))
+        menu.addItem(.separator())
+        let coverage = NSMenuItem(title: "Coverage", action: nil, keyEquivalent: "")
+        let details = NSMenu()
+        details.addItem(info("Integrated tools: details + controls"))
+        details.addItem(info(settings.detectOpenAI ? "OpenAI helper: observing sessions" : "OpenAI helper: off"))
+        details.addItem(info("System input: \(detection.inputStatus)"))
+        details.addItem(.separator())
+        details.addItem(info("Observed sources cannot be stopped"))
+        details.addItem(info("Some automation is not observable"))
+        coverage.submenu = details
+        menu.addItem(coverage)
+        menu.addItem(.separator())
+        menu.addItem(command("Settings…", #selector(showSettings)))
+        menu.addItem(command("Clear History…", #selector(confirmClearHistory)))
+        menu.addItem(command("Quit", #selector(quit)))
+    }
+
+    @objc private func toggleApp(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        toggleAppKey(key)
+    }
+    private func toggleAppKey(_ key: String) {
+        if blocked.contains(key) { blocked.remove(key) } else { blocked.insert(key) }
+        defaults.set(Array(blocked), forKey: "blockedApps")
+        rebuildMenu(); refreshStatus()
+    }
+    @objc private func togglePause() {
+        paused.toggle(); defaults.set(paused, forKey: "paused")
+        rebuildMenu(); refreshStatus()
+    }
+    private func clearRecent() {
+        do {
+            if let historyStore { try historyStore.clear(completedOnly: true) }
+            else if historyError != nil {
+                try HistoryStore.eraseUnreadableStorage()
+                historyStore = try HistoryStore()
+                for event in events where event.ended == nil { persist(event) }
+            }
+            historyError = nil
+        } catch { historyError = error.localizedDescription; refreshStatus(); return }
+        events.removeAll { $0.ended != nil }; rebuildMenu(); refreshStatus()
+    }
+    @objc private func confirmClearHistory() {
+        let alert = NSAlert(); alert.messageText = "Clear activity history?"
+        alert.informativeText = "This erases completed and observed history from this Mac. In-progress items and access restrictions remain."
+        alert.addButton(withTitle: "Clear History"); alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { clearRecent() }
+    }
+    @objc private func openThread(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        openThreadURL(url)
+    }
+    private func openThreadURL(_ url: URL) {
+        guard ["t3code", "t3code-dev"].contains(url.scheme ?? ""), url.host == "threads" else { return }
+        let workspace = NSWorkspace.shared
+        guard let application = workspace.urlForApplication(toOpen: url) else {
+            showThreadOpenError("Open or install T3 Code, then try this thread again.")
+            return
+        }
+        workspace.open([url], withApplicationAt: application, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+            if let error {
+                DispatchQueue.main.async { self?.showThreadOpenError(error.localizedDescription) }
+            }
+        }
+    }
+    private func showThreadOpenError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "Couldn’t open the T3 thread"
+        alert.informativeText = message
+        alert.runModal()
+    }
+    @objc private func quit() { NSApp.terminate(nil) }
+    private func showError(_ message: String) {
+        let alert = NSAlert(); alert.messageText = "\(MonitorIdentity.name) couldn’t start"; alert.informativeText = message
+        alert.runModal(); NSApp.terminate(nil)
+    }
+
+    func prepareExampleMenu(items: [ActivityItem], autosaveName: String) -> NSStatusItem {
+        // Example captures never start the socket server, detectors, or history store.
+        events = items.map { item in
+            var event = item.event
+            event.threadTitle = item.threadTitle
+            event.threadLink = item.threadURL?.absoluteString
+            return event
+        }.sorted { $0.started < $1.started }
+        clients = ["example-session"]
+        status = NSStatusBar.system.statusItem(withLength: StatusIcon.itemLength)
+        status.autosaveName = autosaveName
+        status.button?.image = StatusIcon.cursor
+        status.button?.imageScaling = .scaleNone
+        status.menu = menu
+        menu.delegate = self
+        rebuildMenu()
+        refreshStatus()
+        return status
+    }
+
+    func runSelfTest() {
+        status = NSStatusBar.system.statusItem(withLength: StatusIcon.itemLength)
+        status.button?.image = StatusIcon.cursor
+        status.button?.imageScaling = .scaleNone
+        status.menu = menu
+        let fixtures = FileManager.default.temporaryDirectory.appendingPathComponent("accessbar-app-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: fixtures) }
+        func fixture(_ name: String, _ bundleID: String) -> String {
+            let bundle = fixtures.appendingPathComponent(name + ".app")
+            let contents = bundle.appendingPathComponent("Contents")
+            try! FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            let plist: [String: Any] = ["CFBundleName":name, "CFBundleIdentifier":bundleID, "CFBundlePackageType":"APPL"]
+            let data = try! PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try! data.write(to: contents.appendingPathComponent("Info.plist"))
+            return bundle.path
+        }
+        let alpha = fixture("Example Alpha", "local.accessbar.test.alpha")
+        let beta = fixture("Example Beta", "local.accessbar.test.beta")
+        let first: [String: Any] = ["kind":"begin", "id":"test-1", "app":alpha, "action":"Reading"]
+        let second: [String: Any] = ["kind":"begin", "id":"test-2", "app":beta, "action":"Typing"]
+        precondition(handle(first)["allowed"] as? Bool == true)
+        precondition(handle(second)["allowed"] as? Bool == true)
+        rebuildMenu()
+        let submenu = menu.items[0].submenu!
+        precondition(submenu.items.contains { $0.title == "Stop Using Example Alpha" })
+        precondition(submenu.items.contains { $0.title == "Stop Using Example Beta" })
+        precondition(latestByApp.count == 2)
+        let stop = submenu.items.first { $0.title == "Stop Using Example Alpha" }!
+        toggleApp(stop)
+        precondition(handle(["kind":"begin", "id":"test-3", "app":"local.accessbar.test.alpha", "action":"Clicking"])["allowed"] as? Bool == false)
+        precondition(handle(["kind":"begin", "id":"test-4", "app":beta, "action":"Reading"])["allowed"] as? Bool == true)
+        togglePause()
+        precondition(handle(second)["allowed"] as? Bool == false)
+        togglePause()
+        toggleApp(stop)
+        precondition(handle(first)["allowed"] as? Bool == true)
+        _ = handle(["kind":"end", "id":"test-1", "success":true])
+        _ = handle(["kind":"disconnected", "id":"test-4"])
+        precondition(events.last { $0.id == "test-4" }?.ended != nil)
+        precondition(events.last { $0.id == "test-3" }?.blocked == true)
+        precondition(events.last { $0.id == "test-4" }?.interrupted == true)
+        precondition(events.last { $0.id == "test-4" }?.success == nil)
+        let activeIDs = events.filter { $0.ended == nil }.map(\.id)
+        clearRecent()
+        precondition(events.map(\.id) == activeIDs)
+        for index in 0..<305 {
+            events.append(AccessEvent(id: "history-\(index)", appKey: "example", appName: "Example", icon: nil,
+                action: "Reading", source: "Test", thread: "", started: Date(), ended: Date(), success: true))
+        }
+        trimHistory(limit: 300)
+        precondition(events.count == 300 && events.filter { $0.ended == nil }.map(\.id) == activeIDs)
+        precondition(events.last?.id == "history-304")
+        for index in 0..<25 {
+            events.append(AccessEvent(id: "menu-\(index)", appKey: "example.\(index)", appName: "Example \(index)", icon: nil,
+                action: "Reading", source: "Test", thread: "", started: Date(), ended: Date(), success: true))
+        }
+        events.append(AccessEvent(id: "old-live", appKey: "example.live", appName: "Still Active", icon: nil,
+            action: "Reading", source: "Test", thread: "", started: .distantPast))
+        rebuildMenu()
+        precondition(menu.items[0].submenu!.items.contains { $0.title == "Stop Using Still Active" })
+        print("PASS: app and global blocking, denied/interrupted history, completion, and active requests surviving clear/retention")
+        NSStatusBar.system.removeStatusItem(status)
+    }
+}
+
+final class ControlServer {
+    private let fd: Int32
+    private let path: String
+    private let handler: ([String: Any]) -> [String: Any]
+    private let queue = DispatchQueue(label: "accessbar.socket", attributes: .concurrent)
+
+    init(handler: @escaping ([String: Any]) -> [String: Any]) throws {
+        self.handler = handler
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/AccessBar")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        chmod(dir.path, 0o700)
+        path = dir.appendingPathComponent("control.sock").path
+        fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw Self.error("Could not create the local socket") }
+        var address = sockaddr_un(); address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8CString)
+        guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { close(fd); throw Self.error("Socket path is too long") }
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes.map { UInt8(bitPattern: $0) }) }
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let probe = socket(AF_UNIX, SOCK_STREAM, 0)
+        let running = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0 } }
+        close(probe)
+        guard !running else { close(fd); throw Self.error("\(MonitorIdentity.name) is already running") }
+        unlink(path)
+        let result = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        guard result == 0, listen(fd, 32) == 0 else { close(fd); throw Self.error("Could not listen for app-access events") }
+        chmod(path, 0o600)
+        queue.async { [weak self] in self?.acceptConnections() }
+    }
+
+    private static func error(_ message: String) -> NSError { NSError(domain: "AccessBar", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
+
+    private func acceptConnections() {
+        while true {
+            let client = accept(fd, nil, nil)
+            if client < 0 { if errno == EINTR { continue }; return }
+            var uid: uid_t = 0, gid: gid_t = 0
+            guard getpeereid(client, &uid, &gid) == 0, uid == getuid() else { close(client); continue }
+            var one: Int32 = 1
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            queue.async { [weak self] in self?.serve(client) }
+        }
+    }
+
+    private func serve(_ client: Int32) {
+        var ids = Set<String>()
+        defer {
+            close(client)
+            for id in ids { DispatchQueue.main.sync { _ = handler(["kind": "disconnected", "id": id]) } }
+        }
+        var data = Data(); var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let size = recv(client, &buffer, buffer.count, 0)
+            if size <= 0 { return }
+            data.append(contentsOf: buffer.prefix(size))
+            if data.count > 65536 { return }
+            while let end = data.firstIndex(of: 10) {
+                let line = Data(data[..<end]); data.removeSubrange(...end)
+                guard let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
+                let response = DispatchQueue.main.sync { handler(message) }
+                if let id = message["id"] as? String {
+                    if ["begin", "client"].contains(message["kind"] as? String ?? ""), response["allowed"] as? Bool == true { ids.insert(id) }
+                    if message["kind"] as? String == "end" { ids.remove(id) }
+                }
+                guard var bytes = try? JSONSerialization.data(withJSONObject: response) else { return }
+                bytes.append(10)
+                let written: Bool = bytes.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return false }; var offset = 0
+                    while offset < raw.count { let count = send(client, base.advanced(by: offset), raw.count - offset, 0); if count <= 0 { return false }; offset += count }
+                    return true
+                }
+                if !written { return }
+            }
+        }
+    }
+    deinit { shutdown(fd, SHUT_RDWR); close(fd); unlink(path) }
+}
+
+@main
+enum AccessBarMain {
+    static func main() {
+        let application = NSApplication.shared
+        if CommandLine.arguments.contains("--self-test") {
+            let suite = "local.accessbar.tests.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            let test = AccessBar(defaults: defaults)
+            test.runSelfTest()
+            ThreadResolver.selfTest()
+            ActivityWindowController.selfTest()
+            try! HistoryStore.selfTest()
+            ActivityDetection.selfTest()
+            defaults.removePersistentDomain(forName: suite)
+            return
+        }
+        if let index = CommandLine.arguments.firstIndex(of: "--capture-examples"), CommandLine.arguments.count > index + 1 {
+            do { try ExampleScreenshots.render(into: URL(fileURLWithPath: CommandLine.arguments[index + 1])) }
+            catch { fputs("Screenshot capture failed: \(error)\n", stderr); exit(1) }
+            return
+        }
+        let delegate = AccessBar()
+        application.delegate = delegate
+        withExtendedLifetime(delegate) { application.run() }
+    }
+}
