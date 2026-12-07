@@ -23,6 +23,8 @@ struct AccessEvent: Codable {
     var stepID: String?
     var stepTitle: String?
     var narration: String?
+    // A process-local privacy flag; intentionally not part of CodingKeys.
+    var historyIsMemoryOnly = false
 
     var canStop: Bool { origin == .integration && !appKey.isEmpty && appKey != "App inventory" }
 
@@ -51,7 +53,6 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings: MonitorSettings
     private var historyStore: HistoryStore?
     private var historyError: String?
-    private var historyWasEnabled = true
     private let detection = ActivityDetection()
     private var lastPrune = Date.distantPast
 
@@ -106,7 +107,6 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func loadHistory() {
-        historyWasEnabled = settings.saveHistory
         do {
             let store = try HistoryStore()
             if settings.saveHistory {
@@ -130,13 +130,20 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func persist(_ event: AccessEvent) {
-        guard settings.saveHistory, let historyStore else { return }
+        guard settings.saveHistory, !event.historyIsMemoryOnly, let historyStore else { return }
         do { try historyStore.save(event); historyError = nil }
         catch { historyError = error.localizedDescription }
     }
 
+    private func appendEvent(_ event: AccessEvent) {
+        var event = event
+        event.historyIsMemoryOnly = !settings.saveHistory
+        events.append(event)
+        persist(event)
+    }
+
     private func recordObservation(_ event: AccessEvent) {
-        events.append(event); persist(event); trimHistory(); refreshStatus()
+        appendEvent(event); trimHistory(); refreshStatus()
         if menuOpen { rebuildMenu() }
     }
 
@@ -232,19 +239,23 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ?? settings.historyDescription, helper: detection.helperStatus, input: detection.inputStatus)
     }
 
-    private func settingsChanged() {
+    private func applyHistoryPreference() {
         do {
             if !settings.saveHistory {
+                // Keep the live display, but never persist these intervals again,
+                // even if they are still active when recording resumes.
+                for index in events.indices { events[index].historyIsMemoryOnly = true }
                 if let historyStore { try historyStore.clear() }
-                else if historyError != nil { try HistoryStore.eraseUnreadableStorage(); historyError = nil }
-            }
-            else {
-                if historyStore == nil { historyStore = try HistoryStore() }
-                if !historyWasEnabled { for event in events { try historyStore?.save(event) } }
+                else if historyError != nil { try HistoryStore.eraseUnreadableStorage() }
+            } else if historyStore == nil {
+                historyStore = try HistoryStore()
             }
             historyError = nil
         } catch { historyError = error.localizedDescription }
-        historyWasEnabled = settings.saveHistory
+    }
+
+    private func settingsChanged() {
+        applyHistoryPreference()
         lastPrune = .distantPast; trimHistory()
         detection.configure(openAI: settings.detectOpenAI, input: settings.detectInput)
         rebuildMenu(); refreshStatus()
@@ -307,8 +318,7 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 event.threadTitle = identity.title; event.threadLink = identity.url?.absoluteString
             }
             if denied { event.blocked = true; event.ended = event.started }
-            events.append(event)
-            persist(event)
+            appendEvent(event)
             trimHistory()
             refreshStatus()
             if menuOpen { rebuildMenu() }
@@ -620,7 +630,55 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         precondition(events.last?.stepTitle == nil && events.last?.narration == nil)
         print("PASS: app and global blocking, denied/interrupted history, completion, and active requests surviving clear/retention")
         print("PASS: default-off narration, live settings, title sanitization, and rejection of stale narration")
+        try! testProspectiveHistory(in: fixtures.appendingPathComponent("history"), app: alpha)
         NSStatusBar.system.removeStatusItem(status)
+    }
+
+    private func testProspectiveHistory(in directory: URL, app: String) throws {
+        events.removeAll()
+        historyStore = try HistoryStore(directory: directory)
+        defer { historyStore = nil }
+        func begin(_ id: String) {
+            _ = handle(["kind": "begin", "id": id, "app": app, "action": "Reading"])
+        }
+        func end(_ id: String) {
+            _ = handle(["kind": "end", "id": id, "success": true])
+        }
+        func savedIDs() throws -> Set<String> {
+            Set(try HistoryStore(directory: directory).load().map(\.id))
+        }
+
+        settings.saveHistory = true
+        begin("erased")
+        end("erased")
+        begin("active-before-erase")
+        precondition(try! savedIDs() == ["erased", "active-before-erase"])
+
+        settings.saveHistory = false
+        applyHistoryPreference()
+        precondition(try! savedIDs().isEmpty)
+        begin("finished-while-off")
+        end("finished-while-off")
+        begin("active-while-off")
+        // Observed events must follow the same persistence policy as integration events.
+        recordObservation(AccessEvent(id: "observed-while-off", appKey: "example", appName: "Example",
+                                      action: "Reading", source: "Test", thread: "", started: Date()))
+        precondition(try! savedIDs().isEmpty)
+
+        settings.saveHistory = true
+        applyHistoryPreference()
+        precondition(events.count == 5)
+        precondition(try! savedIDs().isEmpty)
+        end("active-before-erase")
+        endObservation("observed-while-off", interrupted: false)
+        precondition(try! savedIDs().isEmpty)
+        begin("started-after-enable")
+
+        applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        let reopened = try HistoryStore(directory: directory).load()
+        precondition(reopened.map(\.id) == ["started-after-enable"])
+        precondition(reopened[0].ended != nil && reopened[0].interrupted)
+        print("PASS: history erasure stays intact through re-enable, completion, and restart")
     }
 }
 
