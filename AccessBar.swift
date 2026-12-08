@@ -274,7 +274,10 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 historyStore = try HistoryStore(directory: historyDirectory)
                 historyError = nil
             }
-        } catch { historyError = error.localizedDescription }
+        } catch {
+            historyError = error.localizedDescription
+            if settings.historyErasePending { settings.saveHistory = false }
+        }
     }
 
     private func settingsChanged() {
@@ -736,20 +739,23 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         first.applyHistoryPreference()
         first.settings.saveHistory = true
         first.applyHistoryPreference()
-        precondition(first.settings.historyErasePending && !first.canSaveHistory)
+        precondition(first.settings.historyErasePending && !first.settings.saveHistory && !first.canSaveHistory)
         precondition(first.historyError?.contains("fixture erase failure") == true)
         first.appendEvent(event("not-saved-while-pending"))
         first.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
         precondition(try! savedIDs() == ["stored-before-erase"])
 
-        // A new delegate using a new preferences instance retries before loading.
+        // Simulate quitting between requesting re-enable and handling its result.
+        // A fresh delegate must use the pending flag even if saving was requested.
+        first.settings.saveHistory = true
         let restarted = AccessBar(defaults: UserDefaults(suiteName: suite)!, historyDirectory: directory)
         restarted.loadHistory()
-        precondition(restarted.events.isEmpty && !restarted.canSaveHistory)
+        precondition(restarted.events.isEmpty && !restarted.settings.saveHistory && !restarted.canSaveHistory)
         precondition(restarted.historyError?.contains("fixture erase failure") == true)
         restarted.appendEvent(event("still-pending-after-restart"))
 
         precondition(sqlite3_exec(db, "DROP TRIGGER fail_erase", nil, nil, nil) == SQLITE_OK)
+        restarted.settings.saveHistory = true
         restarted.applyHistoryPreference()
         precondition(!restarted.settings.historyErasePending && restarted.canSaveHistory && restarted.historyError == nil)
         restarted.appendEvent(event("started-after-retry"))
