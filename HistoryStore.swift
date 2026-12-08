@@ -9,7 +9,18 @@ struct MonitorSettings {
                                     "detectOpenAI": true, "detectInput": false,
                                     "showActivityDot": true, "openActivityOnLaunch": false, "additionalNarration": false])
     }
-    var saveHistory: Bool { get { defaults.bool(forKey: "saveHistory") } nonmutating set { defaults.set(newValue, forKey: "saveHistory") } }
+    var saveHistory: Bool {
+        get { defaults.bool(forKey: "saveHistory") }
+        nonmutating set {
+            // Record the erase intent before storing the preference that triggered it.
+            if !newValue && saveHistory { historyErasePending = true }
+            defaults.set(newValue, forKey: "saveHistory")
+        }
+    }
+    var historyErasePending: Bool {
+        get { defaults.bool(forKey: "historyErasePending") }
+        nonmutating set { defaults.set(newValue, forKey: "historyErasePending") }
+    }
     var retentionDays: Int { get { defaults.integer(forKey: "retentionDays") } nonmutating set { defaults.set(newValue, forKey: "retentionDays") } }
     var detectOpenAI: Bool { get { defaults.bool(forKey: "detectOpenAI") } nonmutating set { defaults.set(newValue, forKey: "detectOpenAI") } }
     var detectInput: Bool { get { defaults.bool(forKey: "detectInput") } nonmutating set { defaults.set(newValue, forKey: "detectInput") } }

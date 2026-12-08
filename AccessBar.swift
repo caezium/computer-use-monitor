@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Darwin
+import SQLite3
 
 struct AccessEvent: Codable {
     let id: String
@@ -23,6 +24,8 @@ struct AccessEvent: Codable {
     var stepID: String?
     var stepTitle: String?
     var narration: String?
+    // A process-local privacy flag; intentionally not part of CodingKeys.
+    var historyIsMemoryOnly = false
 
     var canStop: Bool { origin == .integration && !appKey.isEmpty && appKey != "App inventory" }
 
@@ -49,13 +52,18 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var activityWindow: ActivityWindowController?
     private var settingsWindow: SettingsWindowController?
     private let settings: MonitorSettings
+    private let historyDirectory: URL
     private var historyStore: HistoryStore?
+    private var canSaveHistory: Bool {
+        settings.saveHistory && !settings.historyErasePending && historyStore != nil
+    }
     private var historyError: String?
-    private var historyWasEnabled = true
     private let detection = ActivityDetection()
     private var lastPrune = Date.distantPast
 
-    init(defaults: UserDefaults = .standard, threadResolver: ThreadResolver = ThreadResolver()) {
+    init(defaults: UserDefaults = .standard, threadResolver: ThreadResolver = ThreadResolver(),
+         historyDirectory: URL = HistoryStore.directory) {
+        self.historyDirectory = historyDirectory
         self.defaults = defaults
         self.threadResolver = threadResolver
         settings = MonitorSettings(defaults)
@@ -106,37 +114,48 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func loadHistory() {
-        historyWasEnabled = settings.saveHistory
+        if settings.historyErasePending || !settings.saveHistory {
+            // Retry before opening the database for display. The off case also
+            // handles preferences from versions that did not track pending erases.
+            settings.historyErasePending = true
+            applyHistoryPreference()
+            return
+        }
         do {
-            let store = try HistoryStore()
-            if settings.saveHistory {
-                events = try store.load()
-                var icons: [String: NSImage] = [:]
-                for index in events.indices where !events[index].appKey.isEmpty {
-                    let key = events[index].appKey
-                    let icon = icons[key] ?? identify(key).2
-                    events[index].icon = icon
-                    if let icon { icons[key] = icon }
-                }
-                // A saved open interval cannot be claimed active after the monitor has restarted.
-                for index in events.indices where events[index].ended == nil {
-                    events[index].ended = Date(); events[index].interrupted = true
-                    try store.save(events[index])
-                }
-            } else { try store.clear() }
+            let store = try HistoryStore(directory: historyDirectory)
+            events = try store.load()
+            var icons: [String: NSImage] = [:]
+            for index in events.indices where !events[index].appKey.isEmpty {
+                let key = events[index].appKey
+                let icon = icons[key] ?? identify(key).2
+                events[index].icon = icon
+                if let icon { icons[key] = icon }
+            }
+            // A saved open interval cannot be claimed active after the monitor has restarted.
+            for index in events.indices where events[index].ended == nil {
+                events[index].ended = Date(); events[index].interrupted = true
+                try store.save(events[index])
+            }
             historyStore = store
             trimHistory()
         } catch { historyError = error.localizedDescription }
     }
 
     private func persist(_ event: AccessEvent) {
-        guard settings.saveHistory, let historyStore else { return }
+        guard canSaveHistory, !event.historyIsMemoryOnly, let historyStore else { return }
         do { try historyStore.save(event); historyError = nil }
         catch { historyError = error.localizedDescription }
     }
 
+    private func appendEvent(_ event: AccessEvent) {
+        var event = event
+        event.historyIsMemoryOnly = !canSaveHistory
+        events.append(event)
+        persist(event)
+    }
+
     private func recordObservation(_ event: AccessEvent) {
-        events.append(event); persist(event); trimHistory(); refreshStatus()
+        appendEvent(event); trimHistory(); refreshStatus()
         if menuOpen { rebuildMenu() }
     }
 
@@ -200,7 +219,8 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 threadURL: identity?.url ?? event.threadLink.flatMap(URL.init(string:)))
         }
         activityWindow.update(items: items, paused: paused, blockedApps: blocked, sessions: clients.count,
-                              historySummary: historyError == nil ? settings.historyDescription : "History error · See Settings")
+                              historySummary: settings.historyErasePending ? "Erase pending · Not saving" :
+                                (historyError == nil ? settings.historyDescription : "History error · See Settings"))
     }
 
     private func trimHistory(limit: Int = HistoryStore.maximumEvents) {
@@ -213,7 +233,7 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return true
         }
         if Date().timeIntervalSince(lastPrune) > 60 {
-            if settings.saveHistory { do { try historyStore?.prune(days: settings.retentionDays) } catch { historyError = error.localizedDescription } }
+            if canSaveHistory { do { try historyStore?.prune(days: settings.retentionDays) } catch { historyError = error.localizedDescription } }
             lastPrune = Date()
         }
     }
@@ -228,23 +248,40 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshSettings() {
-        settingsWindow?.updateStatus(history: historyError.map { "History unavailable: \($0). Existing storage has not been replaced." }
-            ?? settings.historyDescription, helper: detection.helperStatus, input: detection.inputStatus)
+        let storageStatus: String
+        if settings.historyErasePending {
+            let detail = historyError.map { ": \($0)" } ?? ""
+            storageStatus = "Could not erase saved history\(detail). Saving is paused. Try turning saving on again or restarting to retry."
+        } else {
+            storageStatus = historyError.map { "History unavailable: \($0). Existing storage has not been replaced." }
+                ?? settings.historyDescription
+        }
+        settingsWindow?.updateStatus(history: storageStatus, helper: detection.helperStatus, input: detection.inputStatus)
+    }
+
+    private func applyHistoryPreference() {
+        do {
+            if settings.historyErasePending {
+                // Keep the live display, but never persist these intervals again.
+                // Do not load any rows from an old database, even during retry.
+                for index in events.indices { events[index].historyIsMemoryOnly = true }
+                let store = try historyStore ?? HistoryStore(directory: historyDirectory)
+                try store.clear()
+                settings.historyErasePending = false
+                historyStore = store
+                historyError = nil
+            } else if settings.saveHistory && historyStore == nil {
+                historyStore = try HistoryStore(directory: historyDirectory)
+                historyError = nil
+            }
+        } catch {
+            historyError = error.localizedDescription
+            if settings.historyErasePending { settings.saveHistory = false }
+        }
     }
 
     private func settingsChanged() {
-        do {
-            if !settings.saveHistory {
-                if let historyStore { try historyStore.clear() }
-                else if historyError != nil { try HistoryStore.eraseUnreadableStorage(); historyError = nil }
-            }
-            else {
-                if historyStore == nil { historyStore = try HistoryStore() }
-                if !historyWasEnabled { for event in events { try historyStore?.save(event) } }
-            }
-            historyError = nil
-        } catch { historyError = error.localizedDescription }
-        historyWasEnabled = settings.saveHistory
+        applyHistoryPreference()
         lastPrune = .distantPast; trimHistory()
         detection.configure(openAI: settings.detectOpenAI, input: settings.detectInput)
         rebuildMenu(); refreshStatus()
@@ -269,7 +306,7 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if kind == "preferences" { return ["additionalNarration": settings.additionalNarration] }
         if kind == "status" {
             return ["paused": paused, "blockedApps": Array(blocked), "monitoredSessions": clients.count,
-                    "savedHistory": settings.saveHistory, "historyError": historyError ?? "", "additionalNarration": settings.additionalNarration,
+                    "savedHistory": canSaveHistory, "historyError": historyError ?? "", "additionalNarration": settings.additionalNarration,
                     "openAIDetection": detection.helperStatus, "inputDetection": detection.inputStatus,
                     "events": events.suffix(30).map {
                 ["app": $0.appName, "appKey": $0.appKey, "action": $0.action,
@@ -307,8 +344,7 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 event.threadTitle = identity.title; event.threadLink = identity.url?.absoluteString
             }
             if denied { event.blocked = true; event.ended = event.started }
-            events.append(event)
-            persist(event)
+            appendEvent(event)
             trimHistory()
             refreshStatus()
             if menuOpen { rebuildMenu() }
@@ -479,11 +515,13 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuildMenu(); refreshStatus()
     }
     private func clearRecent() {
+        // Do not clear the pending full-erase error via the completed-only action.
+        guard !settings.historyErasePending else { refreshStatus(); return }
         do {
             if let historyStore { try historyStore.clear(completedOnly: true) }
             else if historyError != nil {
                 try HistoryStore.eraseUnreadableStorage()
-                historyStore = try HistoryStore()
+                historyStore = try HistoryStore(directory: historyDirectory)
                 for event in events where event.ended == nil { persist(event) }
             }
             historyError = nil
@@ -620,7 +658,113 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         precondition(events.last?.stepTitle == nil && events.last?.narration == nil)
         print("PASS: app and global blocking, denied/interrupted history, completion, and active requests surviving clear/retention")
         print("PASS: default-off narration, live settings, title sanitization, and rejection of stale narration")
+        try! testProspectiveHistory(in: fixtures.appendingPathComponent("history"), app: alpha)
+        try! Self.testFailedHistoryErase(in: fixtures.appendingPathComponent("failed-history"))
         NSStatusBar.system.removeStatusItem(status)
+    }
+
+    private func testProspectiveHistory(in directory: URL, app: String) throws {
+        events.removeAll()
+        historyStore = try HistoryStore(directory: directory)
+        defer { historyStore = nil }
+        func begin(_ id: String) {
+            _ = handle(["kind": "begin", "id": id, "app": app, "action": "Reading"])
+        }
+        func end(_ id: String) {
+            _ = handle(["kind": "end", "id": id, "success": true])
+        }
+        func savedIDs() throws -> Set<String> {
+            Set(try HistoryStore(directory: directory).load().map(\.id))
+        }
+
+        settings.saveHistory = true
+        begin("erased")
+        end("erased")
+        begin("active-before-erase")
+        precondition(try! savedIDs() == ["erased", "active-before-erase"])
+
+        settings.saveHistory = false
+        applyHistoryPreference()
+        precondition(try! savedIDs().isEmpty)
+        begin("finished-while-off")
+        end("finished-while-off")
+        begin("active-while-off")
+        // Observed events must follow the same persistence policy as integration events.
+        recordObservation(AccessEvent(id: "observed-while-off", appKey: "example", appName: "Example",
+                                      action: "Reading", source: "Test", thread: "", started: Date()))
+        precondition(try! savedIDs().isEmpty)
+
+        settings.saveHistory = true
+        applyHistoryPreference()
+        precondition(events.count == 5)
+        precondition(try! savedIDs().isEmpty)
+        end("active-before-erase")
+        endObservation("observed-while-off", interrupted: false)
+        precondition(try! savedIDs().isEmpty)
+        begin("started-after-enable")
+
+        applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        let reopened = try HistoryStore(directory: directory).load()
+        precondition(reopened.map(\.id) == ["started-after-enable"])
+        precondition(reopened[0].ended != nil && reopened[0].interrupted)
+        print("PASS: history erasure stays intact through re-enable, completion, and restart")
+    }
+
+    private static func testFailedHistoryErase(in directory: URL) throws {
+        let suite = "local.accessbar.failed-erase.\(UUID().uuidString)"
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let first = AccessBar(defaults: prefs, historyDirectory: directory)
+        first.loadHistory()
+
+        func event(_ id: String) -> AccessEvent {
+            AccessEvent(id: id, appKey: "", appName: "Example", action: "Reading",
+                        source: "Test", thread: "", started: Date())
+        }
+        func savedIDs() throws -> [String] {
+            try HistoryStore(directory: directory).load().map(\.id)
+        }
+
+        first.appendEvent(event("stored-before-erase"))
+        var db: OpaquePointer?
+        let opened = sqlite3_open(directory.appendingPathComponent("history.sqlite").path, &db)
+        defer { sqlite3_close(db) }
+        precondition(opened == SQLITE_OK)
+        precondition(sqlite3_exec(db, """
+            CREATE TRIGGER fail_erase BEFORE DELETE ON events
+            BEGIN SELECT RAISE(ABORT, 'fixture erase failure'); END;
+            """, nil, nil, nil) == SQLITE_OK)
+
+        first.settings.saveHistory = false
+        first.applyHistoryPreference()
+        first.settings.saveHistory = true
+        first.applyHistoryPreference()
+        precondition(first.settings.historyErasePending && !first.settings.saveHistory && !first.canSaveHistory)
+        precondition(first.historyError?.contains("fixture erase failure") == true)
+        first.appendEvent(event("not-saved-while-pending"))
+        first.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        precondition(try! savedIDs() == ["stored-before-erase"])
+
+        // Simulate quitting between requesting re-enable and handling its result.
+        // A fresh delegate must use the pending flag even if saving was requested.
+        first.settings.saveHistory = true
+        let restarted = AccessBar(defaults: UserDefaults(suiteName: suite)!, historyDirectory: directory)
+        restarted.loadHistory()
+        precondition(restarted.events.isEmpty && !restarted.settings.saveHistory && !restarted.canSaveHistory)
+        precondition(restarted.historyError?.contains("fixture erase failure") == true)
+        restarted.appendEvent(event("still-pending-after-restart"))
+
+        precondition(sqlite3_exec(db, "DROP TRIGGER fail_erase", nil, nil, nil) == SQLITE_OK)
+        restarted.settings.saveHistory = true
+        restarted.applyHistoryPreference()
+        precondition(!restarted.settings.historyErasePending && restarted.canSaveHistory && restarted.historyError == nil)
+        restarted.appendEvent(event("started-after-retry"))
+        restarted.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        precondition(try! savedIDs() == ["started-after-retry"])
+        let recovered = AccessBar(defaults: UserDefaults(suiteName: suite)!, historyDirectory: directory)
+        recovered.loadHistory()
+        precondition(recovered.events.map(\.id) == ["started-after-retry"])
+        print("PASS: failed erasure suspends saving, survives restart, and retries before new history is saved")
     }
 }
 

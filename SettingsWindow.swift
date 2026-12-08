@@ -143,7 +143,7 @@ final class SettingsWindowController: NSWindowController {
             alert.addButton(withTitle: "Stop Saving & Erase"); alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { refresh(); return }
         }
-        settings.saveHistory = history.state == .on
+        if sender === history { settings.saveHistory = history.state == .on }
         settings.retentionDays = retention.selectedItem?.tag ?? 30
         settings.detectOpenAI = helper.state == .on; settings.detectInput = input.state == .on
         settings.showActivityDot = dot.state == .on; settings.openActivityOnLaunch = openActivity.state == .on
@@ -151,7 +151,7 @@ final class SettingsWindowController: NSWindowController {
         if sender === input, settings.detectInput, !isExample, !CGPreflightListenEventAccess() {
             _ = CGRequestListenEventAccess()
         }
-        refresh(); onChange()
+        onChange(); refresh()
     }
 
     @objc private func loginChanged() {
@@ -184,7 +184,15 @@ final class SettingsWindowController: NSWindowController {
         controller.narration.state = .off; controller.changed(controller.narration)
         precondition(!settings.additionalNarration && changes == 2)
         precondition(controller.window!.contentView!.bounds.height <= (NSScreen.main?.visibleFrame.height ?? 900) - 80)
-        print("PASS: narration toggle default, persistence, callbacks, and scrollable settings sizing")
+        let blocked = SettingsWindowController(settings: settings, isExample: true, onChange: {
+            settings.saveHistory = false
+        }, onClear: {})
+        settings.saveHistory = false
+        blocked.refresh()
+        blocked.history.state = .on
+        blocked.changed(blocked.history)
+        precondition(!settings.saveHistory && blocked.history.state == .off)
+        print("PASS: narration toggle default, persistence, callbacks, scrollable settings sizing, and rejected history enable")
     }
 }
 

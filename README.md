@@ -40,7 +40,7 @@ History survives quitting and restarting. The default retention is 30 days; choo
 
 Only activity metadata is stored: app, action, source, thread identity/title/link, step identity/title, optional narration, times, and result. Raw screenshots, typed text, and prompts are not recorded. Agent descriptions can contain task details and follow the same local retention and erasure settings as other history. The local SQLite database is stored in `~/Library/Application Support/AccessBar/history.sqlite`, with owner-only access. The internal storage name is retained for compatibility.
 
-Settings also include launch at login, opening Activity at startup, the menu-bar indicator, and independent detection toggles. System input detection is off by default and requires macOS Input Monitoring permission. Disabling history storage erases saved history after confirmation; current activity remains in memory until quit.
+Settings also include launch at login, opening Activity at startup, the menu-bar indicator, and independent detection toggles. System input detection is off by default and requires macOS Input Monitoring permission. Disabling history storage erases saved history after confirmation; current activity remains in memory until quit. If erasure fails, the app reports the error and keeps saving paused. It retries before turning saving back on and when the app restarts. Only activity that starts after saving resumes is recorded.
 
 ![Settings](docs/images/settings.png)
 
