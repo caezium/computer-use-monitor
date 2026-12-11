@@ -34,6 +34,14 @@ The shared OpenAI notification is an implementation-specific signal and may chan
 
 ![Observed activity with unavailable controls](docs/images/observed-activity.png)
 
+## Paired Macs
+
+1. On the Mac you want to monitor, open **Paired Devices** in the menu bar, choose **Share This Mac**, and copy a five-minute pairing code.
+2. On the controlling Mac, choose **Pair a Mac…** and paste the code. The Macs connect directly over a shared IPv4 LAN or Tailscale.
+3. Open the paired Mac’s menu to check reachability and current computer-use activity. **Stop Integrated Access** and **Stop Using** an app apply the same controls as the target Mac’s local menu. The target blocks new integrated requests until access is resumed.
+
+Pairing uses a single-use code and an encrypted connection. Sharing starts off. **Stop Sharing This Mac** closes incoming access, and **Paired Controllers** lets you revoke access for an individual Mac. If a paired Mac’s address changes and its other saved route is unavailable, pair it again.
+
 ## History and settings
 
 History survives quitting and restarting. The default retention is 30 days; choose 7 days, 90 days, or until cleared. Storage is capped at the latest 10,000 items while preserving in-progress activity. Unfinished intervals are marked interrupted after a restart, rather than presented as still active or successfully completed.

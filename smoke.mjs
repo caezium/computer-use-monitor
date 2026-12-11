@@ -3,7 +3,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import assert from 'node:assert/strict';
-const child = spawn('/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node', [join(homedir(),'Applications/Computer Use Monitor.app/Contents/Resources/runtime/launch-cua.mjs')], {stdio:['pipe','pipe','pipe']});
+const app = process.argv[2] || join(homedir(), 'Applications/Computer Use Monitor.app');
+const child = spawn('/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node', [join(app, 'Contents/Resources/runtime/launch-cua.mjs')], {stdio:['pipe','pipe','pipe']});
 let buffer='', serial=0;
 const pending=new Map();
 child.stdout.on('data',chunk=>{

@@ -51,6 +51,8 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var timer: Timer?
     private var activityWindow: ActivityWindowController?
     private var settingsWindow: SettingsWindowController?
+    private var pairedDevices: PairedDevices?
+    private var pairedDevicesError: String?
     private let settings: MonitorSettings
     private let historyDirectory: URL
     private var historyStore: HistoryStore?
@@ -89,6 +91,16 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             showError(error.localizedDescription)
         }
         loadHistory()
+        do {
+            let devices = try PairedDevices { [weak self] in self?.remoteStatus(command: $0) }
+            pairedDevices = devices
+            devices.onChange = { [weak self] in
+                if self?.menuOpen == true { self?.rebuildMenu() }
+            }
+            devices.tick(menuOpen: false)
+        } catch {
+            pairedDevicesError = error.localizedDescription
+        }
         detection.onEvent = { [weak self] in self?.recordObservation($0) }
         detection.onEnd = { [weak self] id, interrupted in self?.endObservation(id, interrupted: interrupted) }
         detection.configure(openAI: settings.detectOpenAI, input: settings.detectInput)
@@ -101,6 +113,7 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.detection.configure(openAI: self.settings.detectOpenAI, input: self.settings.detectInput)
             }
             self?.refreshStatus()
+            self?.pairedDevices?.tick(menuOpen: self?.menuOpen == true)
             if self?.menuOpen == true { self?.refreshOpenMenu() }
         }
         if settings.openActivityOnLaunch { showActivity() }
@@ -392,7 +405,13 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshSettings()
     }
 
-    func menuWillOpen(_ menu: NSMenu) { menuOpen = true; rebuildMenu() }
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu == self.menu {
+            menuOpen = true
+            pairedDevices?.tick(menuOpen: true)
+            rebuildMenu()
+        }
+    }
     func menuDidClose(_ menu: NSMenu) { menuOpen = false }
 
     private func refreshOpenMenu() {
@@ -435,10 +454,7 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         use.image = cursor
         let apps = NSMenu()
         let activeApps = Set(events.filter { $0.ended == nil }.map(\.appKey))
-        let menuEvents = Array(latestByApp.sorted {
-            if activeApps.contains($0.appKey) != activeApps.contains($1.appKey) { return activeApps.contains($0.appKey) }
-            return $0.started > $1.started
-        }.prefix(max(20, activeApps.count)))
+        let menuEvents = appMenuEvents(activeApps: activeApps)
         for event in menuEvents {
             let stopped = event.canStop && blocked.contains(event.appKey)
             let item = event.canStop ? command(stopped ? "Resume Using \(event.appName)" : "Stop Using \(event.appName)", #selector(toggleApp(_:)), object: event.appKey) : info(event.appName)
@@ -484,6 +500,7 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let activeCount = events.filter { $0.ended == nil }.count
         menu.addItem(info(paused ? "Integrated tools paused" : activeCount > 0 ? "\(activeCount) active item\(activeCount == 1 ? "" : "s")" : "No activity detected"))
         menu.addItem(command(paused ? "Resume Integrated Access" : "Stop Integrated Access", #selector(togglePause)))
+        if pairedDevices != nil || pairedDevicesError != nil { menu.addItem(pairedDeviceMenu()) }
         menu.addItem(.separator())
         let coverage = NSMenuItem(title: "Coverage", action: nil, keyEquivalent: "")
         let details = NSMenu()
@@ -501,17 +518,33 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(command("Quit", #selector(quit)))
     }
 
+    private func appMenuEvents(activeApps: Set<String>) -> [AccessEvent] {
+        Array(latestByApp.sorted {
+            if activeApps.contains($0.appKey) != activeApps.contains($1.appKey) { return activeApps.contains($0.appKey) }
+            return $0.started > $1.started
+        }.prefix(max(20, activeApps.count)))
+    }
+
     @objc private func toggleApp(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
         toggleAppKey(key)
     }
     private func toggleAppKey(_ key: String) {
-        if blocked.contains(key) { blocked.remove(key) } else { blocked.insert(key) }
+        setAppBlocked(key, to: !blocked.contains(key))
+    }
+    private func setAppBlocked(_ key: String, to shouldBlock: Bool) {
+        guard blocked.contains(key) != shouldBlock else { return }
+        if shouldBlock { blocked.insert(key) } else { blocked.remove(key) }
         defaults.set(Array(blocked), forKey: "blockedApps")
         rebuildMenu(); refreshStatus()
     }
     @objc private func togglePause() {
-        paused.toggle(); defaults.set(paused, forKey: "paused")
+        setPaused(!paused)
+    }
+    private func setPaused(_ value: Bool) {
+        guard paused != value else { return }
+        paused = value
+        defaults.set(paused, forKey: "paused")
         rebuildMenu(); refreshStatus()
     }
     private func clearRecent() {
@@ -619,6 +652,14 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         togglePause()
         toggleApp(stop)
         precondition(handle(first)["allowed"] as? Bool == true)
+        let remoteKey = "local.accessbar.test.alpha"
+        precondition(remoteStatus(command: .setApp(key: remoteKey, blocked: true))?.apps.first { $0.key == remoteKey }?.blocked == true)
+        precondition(handle(first)["allowed"] as? Bool == false)
+        precondition(remoteStatus(command: .setApp(key: remoteKey, blocked: false))?.apps.first { $0.key == remoteKey }?.blocked == false)
+        precondition(remoteStatus(command: .setPaused(true))?.paused == true)
+        precondition(handle(first)["allowed"] as? Bool == false)
+        precondition(remoteStatus(command: .setPaused(false))?.paused == false)
+        precondition(remoteStatus(command: .setApp(key: "unknown.app", blocked: true)) == nil)
         _ = handle(["kind":"end", "id":"test-1", "success":true])
         _ = handle(["kind":"disconnected", "id":"test-4"])
         precondition(events.last { $0.id == "test-4" }?.ended != nil)
@@ -768,6 +809,208 @@ final class AccessBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+private extension AccessBar {
+    func remoteStatus(command: DeviceCommand?) -> DeviceStatus? {
+        let controllable = Set(events.lazy.filter(\.canStop).map(\.appKey))
+        switch command {
+        case .setPaused(let value):
+            setPaused(value)
+        case .setApp(let key, let value):
+            guard blocked.contains(key) || controllable.contains(key) else { return nil }
+            setAppBlocked(key, to: value)
+        case nil: break
+        }
+
+        let active = events.filter { $0.ended == nil }
+        let latestActions = Dictionary(active.map { ($0.appKey, $0.action) }, uniquingKeysWith: { _, last in last })
+        let allApps = latestByApp
+        let visible = Set(appMenuEvents(activeApps: Set(latestActions.keys)).map(\.appKey))
+        let appEvents = allApps.filter { visible.contains($0.appKey) || controllable.contains($0.appKey) }
+        var apps = appEvents.map { event in
+            DeviceStatus.App(key: event.appKey, name: event.appName,
+                             canStop: controllable.contains(event.appKey) || blocked.contains(event.appKey),
+                             blocked: blocked.contains(event.appKey), activeAction: latestActions[event.appKey])
+        }
+        for key in blocked.subtracting(appEvents.map(\.appKey)).sorted() {
+            apps.append(DeviceStatus.App(key: key, name: identify(key).1, canStop: true,
+                                         blocked: true, activeAction: latestActions[key]))
+        }
+        return DeviceStatus(paused: paused, activeCount: active.count, apps: apps)
+    }
+
+    func pairedDeviceMenu() -> NSMenuItem {
+        let item = NSMenuItem(title: "Paired Devices", action: nil, keyEquivalent: "")
+        let devicesMenu = NSMenu()
+        item.submenu = devicesMenu
+        guard let pairedDevices else {
+            devicesMenu.addItem(info("Paired devices unavailable"))
+            if let pairedDevicesError { devicesMenu.items.last?.toolTip = pairedDevicesError }
+            return item
+        }
+
+        for device in pairedDevices.devices.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
+            devicesMenu.addItem(deviceMenuItem(device, pairedDevices: pairedDevices))
+        }
+        if !pairedDevices.devices.isEmpty { devicesMenu.addItem(.separator()) }
+        devicesMenu.addItem(command("Pair a Mac…", #selector(pairMac)))
+        devicesMenu.addItem(command(pairedDevices.isSharing ? "Stop Sharing This Mac" : "Share This Mac",
+                                    #selector(toggleDeviceSharing)))
+        if pairedDevices.isSharing {
+            if pairedDevices.canInvite {
+                devicesMenu.addItem(command("Copy 5-Minute Pairing Code", #selector(copyPairingCode)))
+            } else {
+                let waiting = info(pairedDevices.sharingError == nil ? "Waiting for LAN or Tailscale" : "Sharing unavailable")
+                waiting.toolTip = pairedDevices.sharingError
+                devicesMenu.addItem(waiting)
+            }
+        }
+        if !pairedDevices.controllers.isEmpty {
+            let controllers = NSMenuItem(title: "Paired Controllers", action: nil, keyEquivalent: "")
+            let controllerMenu = NSMenu()
+            for controller in pairedDevices.controllers {
+                controllerMenu.addItem(command("Revoke \(controller.name)…", #selector(revokeController(_:)), object: controller.id))
+            }
+            controllers.submenu = controllerMenu
+            devicesMenu.addItem(controllers)
+        }
+        return item
+    }
+
+    func deviceMenuItem(_ device: PairedDevice, pairedDevices: PairedDevices) -> NSMenuItem {
+        let connection = pairedDevices.connection(for: device.id)
+        let state = connection.map { "Online · \($0.via)" } ?? (pairedDevices.isChecking(device.id) ? "Checking…" : "Offline")
+        let item = NSMenuItem(title: "\(device.name) · \(state)", action: nil, keyEquivalent: "")
+        let actions = NSMenu()
+        item.submenu = actions
+        if let status = connection?.status {
+            if status.activeCount > 0 {
+                actions.addItem(info("\(status.activeCount) active item\(status.activeCount == 1 ? "" : "s")"))
+            } else {
+                actions.addItem(info("No activity detected"))
+            }
+            let busy = pairedDevices.isSendingControl(device.id)
+            let title = status.paused ? "Resume Integrated Access" : "Stop Integrated Access"
+            actions.addItem(busy ? info("Updating Integrated Access…") :
+                command(title, #selector(controlPairedDevice(_:)), object: (device.id, DeviceCommand.setPaused(!status.paused))))
+            let apps = NSMenu()
+            for app in status.apps {
+                if app.canStop && !busy {
+                    let title = app.blocked ? "Resume Using \(app.name)" : "Stop Using \(app.name)"
+                    apps.addItem(command(title, #selector(controlPairedDevice(_:)),
+                                         object: (device.id, DeviceCommand.setApp(key: app.key, blocked: !app.blocked))))
+                } else {
+                    apps.addItem(info(app.name))
+                }
+                var detail: [String] = []
+                if app.blocked { detail.append("Integrated access stopped") }
+                if let action = app.activeAction { detail.append("\(action) active") }
+                if !detail.isEmpty {
+                    let status = info(detail.joined(separator: " · "))
+                    status.indentationLevel = 1
+                    apps.addItem(status)
+                }
+            }
+            if !apps.items.isEmpty {
+                let appControls = NSMenuItem(title: "Computer Use by App", action: nil, keyEquivalent: "")
+                appControls.submenu = apps
+                actions.addItem(appControls)
+            }
+            actions.addItem(.separator())
+        }
+        actions.addItem(command("Check Now", #selector(checkPairedDevice(_:)), object: device.id))
+        actions.addItem(command("Forget Device…", #selector(forgetPairedDevice(_:)), object: device.id))
+        return item
+    }
+
+    @objc func toggleDeviceSharing() {
+        guard let pairedDevices else { return }
+        do { try pairedDevices.setSharing(!pairedDevices.isSharing) }
+        catch { showDeviceError(error) }
+    }
+
+    @objc func copyPairingCode() {
+        guard let pairedDevices else { return }
+        do {
+            let code = try pairedDevices.pairingCode()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(code, forType: .string)
+        } catch { showDeviceError(error) }
+    }
+
+    @objc func pairMac() {
+        guard let pairedDevices else { return }
+        let alert = NSAlert()
+        alert.messageText = "Pair a Mac"
+        alert.informativeText = "On the other Mac, open Paired Devices, share that Mac, and copy its pairing code. Both Macs need to be on the same LAN or Tailscale network."
+        let code = NSTextField(frame: NSRect(x: 0, y: 0, width: 390, height: 24))
+        code.placeholderString = "Paste pairing code"
+        code.setAccessibilityLabel("Pairing code")
+        alert.accessoryView = code
+        alert.addButton(withTitle: "Pair")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = code
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        pairedDevices.pair(code: code.stringValue) { [weak self] result in
+            switch result {
+            case .success(let device):
+                let confirmation = NSAlert()
+                confirmation.messageText = "Paired with \(device.name)"
+                confirmation.informativeText = "Open Paired Devices to check its activity or control integrated access."
+                confirmation.runModal()
+            case .failure(let error): self?.showDeviceError(error)
+            }
+        }
+    }
+
+    @objc func controlPairedDevice(_ sender: NSMenuItem) {
+        guard let (id, command) = sender.representedObject as? (UUID, DeviceCommand),
+              let pairedDevices, let device = pairedDevices.devices.first(where: { $0.id == id }) else { return }
+        pairedDevices.refresh(device, command: command) { [weak self] error in
+            if let error { self?.showDeviceError(error) }
+        }
+    }
+
+    @objc func checkPairedDevice(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let pairedDevices, let device = pairedDevices.devices.first(where: { $0.id == id }) else { return }
+        pairedDevices.refresh(device)
+    }
+
+    @objc func forgetPairedDevice(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let pairedDevices, let device = pairedDevices.devices.first(where: { $0.id == id }) else { return }
+        guard confirmDeviceRemoval("Forget \(device.name)?", action: "Forget Device") else { return }
+        do { try pairedDevices.forget(id) }
+        catch { showDeviceError(error) }
+    }
+
+    @objc func revokeController(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let pairedDevices, let controller = pairedDevices.controllers.first(where: { $0.id == id }) else { return }
+        guard confirmDeviceRemoval("Revoke access for \(controller.name)?", action: "Revoke Access") else { return }
+        do { try pairedDevices.revoke(id) }
+        catch { showDeviceError(error) }
+    }
+
+    func confirmDeviceRemoval(_ message: String, action: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.addButton(withTitle: action)
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    func showDeviceError(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = "Paired Devices"
+        alert.informativeText = error.localizedDescription
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+}
+
 final class ControlServer {
     private let fd: Int32
     private let path: String
@@ -860,6 +1103,7 @@ enum AccessBarMain {
             try! HistoryStore.selfTest()
             ActivityDetection.selfTest()
             SettingsWindowController.selfTest()
+            try! PairedDevices.selfTest()
             defaults.removePersistentDomain(forName: suite)
             return
         }

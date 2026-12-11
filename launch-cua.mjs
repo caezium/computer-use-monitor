@@ -9,7 +9,7 @@ import { bridgeMCP, readPreferences } from './mcp-bridge.mjs';
 const home = homedir();
 const root = dirname(fileURLToPath(import.meta.url));
 const cache = join(home, '.codex/plugins/cache/openai-bundled/unified-computer-use');
-const versions = readdirSync(cache).sort((a,b) => b.localeCompare(a, undefined, { numeric: true }));
+const versions = existsSync(cache) ? readdirSync(cache).sort((a,b) => b.localeCompare(a, undefined, { numeric: true })) : [];
 const manifest = versions.map(v => join(cache, v, '.mcp.json')).find(existsSync);
 if (!manifest) throw new Error('Install Computer Use in ChatGPT before starting Computer Use Monitor.');
 const config = JSON.parse(readFileSync(manifest, 'utf8')).mcpServers.cua_repl;
@@ -23,7 +23,8 @@ env.NODE_REPL_TRUSTED_SERVICES = JSON.stringify({
   sky: join(root, 'sky-service.mjs'),
 });
 env.NODE_REPL_TRUSTED_CODE_PATHS = [env.NODE_REPL_TRUSTED_CODE_PATHS, root].filter(Boolean).join(':');
-const app = join(home, 'Applications', 'Computer Use Monitor.app');
+const bundledApp = join(root, '../../..');
+const app = existsSync(join(bundledApp, 'Contents/Info.plist')) ? bundledApp : join(home, 'Applications', 'Computer Use Monitor.app');
 const monitorSocket = join(home, 'Library/Application Support/AccessBar/control.sock');
 const monitorIsReady = () => new Promise(resolve => {
   const socket = net.createConnection(monitorSocket);
